@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+  <defs>
+    <linearGradient id="grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0ea5e9" />
+      <stop offset="50%" stop-color="#6366f1" />
+      <stop offset="100%" stop-color="#a855f7" />
+    </linearGradient>
+  </defs>
+  <rect width="100" height="100" rx="24" fill="url(#grad)" />
+  <!-- Open Book Icon -->
+  <path d="M 24 32 C 34 30, 44 32, 50 36 C 56 32, 66 30, 76 32 L 76 72 C 66 70, 56 72, 50 76 C 44 72, 34 70, 24 72 Z" fill="#ffffff" fill-opacity="0.95" />
+  <line x1="50" y1="36" x2="50" y2="76" stroke="#0ea5e9" stroke-width="3" stroke-linecap="round" />
+  <!-- AI Sparkle Icon -->
+  <path d="M 74 20 L 76 25 L 81 27 L 76 29 L 74 34 L 72 29 L 67 27 L 72 25 Z" fill="#fbbf24" />
+</svg>

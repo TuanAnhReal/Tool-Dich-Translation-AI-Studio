@@ -12,7 +12,10 @@ export default defineConfig(({ mode }) => {
       plugins: [react()],
       define: {
         'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
-        'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY)
+        'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
+        'process.env.OPENROUTER_API_KEY': JSON.stringify(env.OPENROUTER_API_KEY),
+        'process.env.GROK_API_KEY': JSON.stringify(env.GROK_API_KEY || env.GROQ_API_KEY),
+        'process.env.GROQ_API_KEY': JSON.stringify(env.GROK_API_KEY || env.GROQ_API_KEY)
       },
       resolve: {
         alias: {

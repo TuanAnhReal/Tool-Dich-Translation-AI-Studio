@@ -17,6 +17,21 @@ class QuotaManager {
   // Allow App to update configs (e.g. from user edits)
   public updateConfigs(newConfigs: ModelQuota[]) {
     this.currentConfigs = newConfigs;
+    const today = new Date().toISOString().split('T')[0];
+    this.currentConfigs.forEach(model => {
+      if (!this.usage[model.id]) {
+        this.usage[model.id] = {
+          requestsToday: 0,
+          lastResetDate: today,
+          recentRequests: [],
+          cooldownUntil: 0,
+          isDepleted: false,
+          activeKeyIndex: 0,
+          depletedKeys: []
+        };
+      }
+    });
+    this.saveUsage();
     this.notifyListeners();
   }
 
@@ -27,11 +42,15 @@ class QuotaManager {
   private loadUsage() {
     try {
       const stored = localStorage.getItem(STORAGE_KEY);
-      if (stored) {
-        this.usage = JSON.parse(stored);
+      if (stored && stored !== 'undefined' && stored !== 'null') {
+        const parsed = JSON.parse(stored);
+        if (parsed && typeof parsed === 'object') {
+          this.usage = parsed;
+        }
       }
     } catch (e) {
       console.error("Failed to load quota usage", e);
+      this.usage = {};
     }
     
     // Initialize missing models and check for daily reset
@@ -46,7 +65,9 @@ class QuotaManager {
           lastResetDate: today,
           recentRequests: [],
           cooldownUntil: 0,
-          isDepleted: false
+          isDepleted: false,
+          activeKeyIndex: 0,
+          depletedKeys: []
         };
       }
     });
@@ -75,6 +96,11 @@ class QuotaManager {
 
   public getModelUsage(modelId: string): ModelUsage {
     return this.usage[modelId];
+  }
+
+  public getActiveKeyIndex(modelId: string): number {
+    const usage = this.usage[modelId];
+    return usage?.activeKeyIndex || 0;
   }
 
   /**
@@ -174,6 +200,8 @@ class QuotaManager {
     if (usage) {
       usage.requestsToday++;
       usage.recentRequests.push(Date.now());
+      // Reset consecutive 429 error count upon successful request
+      usage.consecutiveRateLimits = 0;
       
       // Clean up old requests to keep array small
       const now = Date.now();
@@ -184,29 +212,108 @@ class QuotaManager {
   }
 
   /**
-   * Call this when a 429 (Too Many Requests) error occurs (Short term block)
+   * Call this when a 429 (Too Many Requests) error occurs.
+   * EXPONENTIAL BACKOFF WITH JITTER (Sprint 2 - B3):
+   * Lần 1: ~5s - 7s
+   * Lần 2: ~15s - 20s
+   * Lần 3: ~30s - 38s
+   * Lần 4: ~60s - 75s
+   * Lần 5+: ~120s - 150s (Max ceiling)
    */
-  public recordRateLimit(modelId: string) {
+  public recordRateLimit(modelId: string): number {
     const usage = this.usage[modelId];
     if (usage) {
-      // Set cooldown for 60 seconds (standard backoff)
-      usage.cooldownUntil = Date.now() + 60000; 
+      const attempts = (usage.consecutiveRateLimits || 0) + 1;
+      usage.consecutiveRateLimits = attempts;
+
+      if (attempts >= 10) {
+        usage.isDepleted = true;
+        this.saveUsage();
+        console.info(`[System] Model ${modelId} đã bị tắt tự động do quá nhiều lỗi liên tiếp. Vui lòng bật lại hoặc chờ Reset.`);
+        return -1;
+      }
+
+      const baseBackoffs = [5, 15, 30, 60, 120];
+      const baseSec = baseBackoffs[Math.min(attempts - 1, baseBackoffs.length - 1)];
+      const jitterFactor = 0.8 + Math.random() * 0.4;
+      const cooldownSec = Math.max(3, Math.round(baseSec * jitterFactor));
+
+      usage.cooldownUntil = Date.now() + cooldownSec * 1000;
       this.saveUsage();
+      
+      // Use console.info instead of warn/error to avoid devtool spam
+      console.info(`[Model Status] ${modelId} đang bận (Lần thử ${attempts}). Chuyển sang model khác tạm thời (${cooldownSec}s)...`);
+      return cooldownSec;
     }
+    return 15;
   }
 
   /**
-   * Call this when a "Quota Exceeded" / "Resource Exhausted" error occurs (Long term block)
+   * Call this when a "Quota Exceeded" / "Resource Exhausted" error occurs for a specific key
+   * Returns true if there is still another key available to try, false if all keys are depleted.
    */
-  public markAsDepleted(modelId: string) {
+  public markKeyAsDepleted(modelId: string, totalKeys: number): boolean {
       const usage = this.usage[modelId];
-      if (usage) {
+      if (!usage) return false;
+
+      const activeIndex = usage.activeKeyIndex || 0;
+      const depletedKeys = usage.depletedKeys || [];
+      
+      if (!depletedKeys.includes(activeIndex)) {
+          depletedKeys.push(activeIndex);
+          usage.depletedKeys = depletedKeys;
+      }
+
+      if (depletedKeys.length >= totalKeys) {
           usage.isDepleted = true;
-          // Set cooldown for 1 hour just in case logic checks cooldown first
           usage.cooldownUntil = Date.now() + 3600000; 
           this.saveUsage();
-          console.warn(`Model ${modelId} has been marked as DEPLETED (Quota Exceeded) for today.`);
+          console.info(`[System] Model ${modelId} đã hết Quota ở tất cả ${totalKeys} keys. Model đã được tắt.`);
+          return false;
       }
+
+      let nextIndex = (activeIndex + 1) % totalKeys;
+      while (depletedKeys.includes(nextIndex) && depletedKeys.length < totalKeys) {
+          nextIndex = (nextIndex + 1) % totalKeys;
+      }
+
+      usage.activeKeyIndex = nextIndex;
+      this.saveUsage();
+      console.info(`[Model Status] Key index ${activeIndex} của ${modelId} đã hết Quota. Đang chuyển sang key index ${nextIndex}.`);
+      return true; // Another key is available
+  }
+
+  /**
+   * Xoay vòng key tạm thời do bị Rate Limit (429) hoặc 503, không đánh dấu là hết Quota vĩnh viễn
+   * Trả về true nếu chuyển sang key khác thành công.
+   */
+  public rotateKey(modelId: string, totalKeys: number): boolean {
+      const usage = this.usage[modelId];
+      if (!usage || totalKeys <= 1) return false;
+
+      const activeIndex = usage.activeKeyIndex || 0;
+      const depletedKeys = usage.depletedKeys || [];
+      
+      if (depletedKeys.length >= totalKeys) {
+          return false;
+      }
+
+      let nextIndex = (activeIndex + 1) % totalKeys;
+      let loopCount = 0;
+      
+      while (depletedKeys.includes(nextIndex) && loopCount < totalKeys) {
+          nextIndex = (nextIndex + 1) % totalKeys;
+          loopCount++;
+      }
+
+      if (nextIndex === activeIndex || loopCount >= totalKeys) {
+          return false;
+      }
+
+      usage.activeKeyIndex = nextIndex;
+      this.saveUsage();
+      console.info(`[Model Status] Key index ${activeIndex} của ${modelId} báo bận (Rate Limit). Tạm thời chuyển sang key index ${nextIndex}.`);
+      return true;
   }
 
   /**
@@ -239,7 +346,9 @@ class QuotaManager {
             ...this.usage[key],
             requestsToday: 0,
             isDepleted: false,
-            lastResetDate: today
+            lastResetDate: today,
+            activeKeyIndex: 0,
+            depletedKeys: []
         };
     }
     this.saveUsage();

@@ -49,6 +49,7 @@ export interface StoryInfo {
 export interface ModelQuota {
   id: string;
   name: string;
+  provider?: 'gemini' | 'groq' | 'openrouter';
   rpmLimit: number; // Requests Per Minute
   rpdLimit: number; // Requests Per Day
   priority: number; // 1 is highest
@@ -60,5 +61,28 @@ export interface ModelUsage {
   lastResetDate: string; // YYYY-MM-DD
   recentRequests: number[]; // Timestamps for RPM calculation
   cooldownUntil: number; // Timestamp when model is available again (0 if ready)
-  isDepleted: boolean; // True if daily limit reached
+  isDepleted: boolean; // True if ALL API keys for this model are depleted
+  consecutiveRateLimits?: number; // Số lần liên tiếp dính lỗi 429 cho exponential backoff
+  activeKeyIndex?: number; // Chỉ mục của API key đang được sử dụng
+  depletedKeys?: number[]; // Danh sách các chỉ mục API key đã hết quota
 }
+
+export interface ProjectItem {
+  id: string;
+  title: string;
+  author: string;
+  coverPreviewUrl?: string | null;
+  totalFiles: number;
+  completedFiles: number;
+  lastUpdated: string;
+  storageKey: string;
+}
+
+export interface DynamicGlossaryEntry {
+  raw: string;
+  translated: string;
+  category?: string; // Nhân vật, Địa danh, Môn phái, Chiêu thức, Khác
+  count?: number;
+}
+
+

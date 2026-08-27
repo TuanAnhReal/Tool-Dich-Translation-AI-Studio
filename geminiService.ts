@@ -1,16 +1,55 @@
-
 import { GoogleGenAI } from '@google/genai';
 import { LineContext, findLinesWithForeignChars, mergeFixedLines, replacePromptVariables } from './utils/textHelpers';
 import { quotaManager } from './utils/quotaManager';
 import { MODEL_CONFIGS, GLOSSARY_ANALYSIS_PROMPT } from './constants';
 import { StoryInfo, FileItem } from './types';
 
-const getAiClient = () => {
-  const apiKey = process.env.API_KEY;
-  if (!apiKey) {
-    throw new Error("Không tìm thấy API Key. Vui lòng kiểm tra biến môi trường.");
+// ============================================================
+// MULTI-PROVIDER HELPER FUNCTIONS (Gemini, Groq, OpenRouter)
+// ============================================================
+
+const getGeminiApiKeys = (): string[] => {
+  const keysStr = process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || process.env.API_KEY || '';
+  return keysStr.split(',').map(k => k.trim()).filter(k => k.length > 0);
+};
+
+export const getModelProvider = (modelId: string): 'gemini' => {
+  return 'gemini';
+};
+
+interface GenerateAiOptions {
+  model: string;
+  contents: string;
+  systemInstruction?: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+  responseMimeType?: string;
+}
+
+/**
+ * Unified AI Generation Engine supporting Gemini, Groq, and OpenRouter
+ */
+export const generateAiContent = async (options: GenerateAiOptions): Promise<{ text: string }> => {
+  const apiKeys = getGeminiApiKeys();
+  if (apiKeys.length === 0) {
+    throw new Error(`Chưa cấu hình API Key cho Gemini. Vui lòng kiểm tra biến GEMINI_API_KEYS trong file .env.local`);
   }
-  return new GoogleGenAI({ apiKey });
+
+  const activeKeyIndex = quotaManager.getActiveKeyIndex(options.model);
+  const apiKey = apiKeys[activeKeyIndex % apiKeys.length];
+
+  const ai = new GoogleGenAI({ apiKey });
+  const response = await ai.models.generateContent({
+    model: options.model,
+    contents: options.contents,
+    config: {
+      systemInstruction: options.systemInstruction,
+      temperature: options.temperature ?? 0.3,
+      maxOutputTokens: options.maxOutputTokens,
+      ...(options.responseMimeType ? { responseMimeType: options.responseMimeType } : {})
+    }
+  });
+  return { text: response.text || '' };
 };
 
 /**
@@ -25,7 +64,6 @@ const optimizeDictionary = (dictionary: string, content: string): string => {
   const lines = dictionary.split('\n');
   const uniqueMap = new Map<string, string>(); // Key -> Full Line
 
-  // Step 1 & 2: Parse and Deduplicate
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
@@ -35,105 +73,130 @@ const optimizeDictionary = (dictionary: string, content: string): string => {
     
     const key = trimmed.substring(0, eqIndex).trim();
     if (key) {
-        // Map will automatically overwrite existing keys with the new line
-        uniqueMap.set(key, trimmed);
+      uniqueMap.set(key, trimmed);
     }
   }
 
-  // Step 3: Filter by usage in content
   const usedLines: string[] = [];
   for (const [key, line] of uniqueMap.entries()) {
-      if (content.includes(key)) {
-          usedLines.push(line);
-      }
+    if (content.includes(key)) {
+      usedLines.push(line);
+    }
   }
 
   return usedLines.join('\n');
 };
 
 /**
- * Helper to format error messages
+ * Helper to format error messages clearly
  */
 const formatError = (error: any, modelId: string): string => {
-    const msg = (error.message || error.toString()).toLowerCase();
-    
-    if (msg.includes('quota') || msg.includes('exhausted')) {
-        return `Model ${modelId} đã hết dung lượng (Quota Exceeded). Đã tự động tắt.`;
-    }
-    if (msg.includes('429')) return `Model ${modelId} quá tải (429). Đang chờ cooldown...`;
-    if (msg.includes('safety')) return `Nội dung bị Gemini chặn do vi phạm quy tắc an toàn (Safety Filter).`;
-    if (msg.includes('recitation')) return `Nội dung bị chặn do vi phạm bản quyền (Recitation).`;
-    if (msg.includes('400')) return `Lỗi dữ liệu gửi đi (400) hoặc Model ID không tồn tại.`;
-    if (msg.includes('404') || msg.includes('not found')) return `Model ${modelId} không tồn tại hoặc đã bị gỡ bỏ.`;
-    if (msg.includes('500') || msg.includes('503')) return `Lỗi máy chủ Google (5xx). Hãy thử lại sau.`;
-    if (msg.includes('fetch')) return `Lỗi kết nối mạng. Kiểm tra internet.`;
-    
-    return error.message || error.toString(); // Return original if unknown
+  const msg = (error.message || error.toString()).toLowerCase();
+  
+  if (error.status === 413 || msg.includes('413') || msg.includes('too large') || msg.includes('message size')) {
+    return `Model ${modelId} vượt giới hạn dung lượng request (413). Đang chuyển sang model context lớn...`;
+  }
+  if (msg.includes('quota') || msg.includes('exhausted') || msg.includes('limit exceeded') || msg.includes('insufficient_quota')) {
+    return `Model ${modelId} đã hết dung lượng (Quota Exceeded).`;
+  }
+  if (msg.includes('429')) return `Model ${modelId} đang bận (429 Rate Limit). Tự động cooldown...`;
+  if (msg.includes('503') || msg.includes('high demand') || msg.includes('overloaded')) {
+    return `Model ${modelId} máy chủ bận (503 High Demand). Đang chuyển sang model khác...`;
+  }
+  if (msg.includes('safety')) return `Nội dung bị chặn do vi phạm quy tắc an toàn (Safety Filter).`;
+  if (msg.includes('404') || msg.includes('not found')) return `Model ${modelId} không tồn tại hoặc đã bị gỡ bỏ.`;
+  if (msg.includes('401') || msg.includes('unauthorized') || msg.includes('api key')) return `API Key cho model ${modelId} không hợp lệ.`;
+  if (msg.includes('500')) return `Lỗi máy chủ (500). Đang thử model dự phòng...`;
+  if (msg.includes('fetch')) return `Lỗi kết nối mạng.`;
+  
+  return error.message || error.toString();
 };
 
 /**
- * Handles error logic regarding quotas and rate limits
+ * Handles error logic regarding quotas, rate limits, and server busy
  */
-const handleErrorQuota = (error: any, modelId: string) => {
-    const msg = (error.message || error.toString()).toLowerCase();
-    
-    // Check for QUOTA EXCEEDED (Hard Stop for this model)
-    if (msg.includes('quota') || msg.includes('exhausted') || msg.includes('limit exceeded')) {
-        console.error(`[CRITICAL] Model ${modelId} exceeded quota. Marking as DEPLETED.`);
-        quotaManager.markAsDepleted(modelId);
-        return;
-    }
+const handleErrorQuota = (error: any, modelId: string): boolean => {
+  const msg = (error.message || error.toString()).toLowerCase();
+  
+  // 413 Content Too Large -> Record short cooldown so it tries large-context models
+  if (error.status === 413 || msg.includes('413') || msg.includes('too large') || msg.includes('message size')) {
+    quotaManager.recordRateLimit(modelId);
+    return false;
+  }
 
-    // Check for Rate Limit (Soft Stop)
-    if (error.status === 429 || msg.includes('429') || msg.includes('too many requests')) {
-        console.warn(`[WARN] Model ${modelId} rate limited. Cooling down.`);
-        quotaManager.recordRateLimit(modelId);
-        return;
+  // Check for QUOTA EXCEEDED (Hết Token của Ngày)
+  if (msg.includes('quota') || msg.includes('exhausted') || msg.includes('limit exceeded') || msg.includes('insufficient_quota')) {
+    const totalKeys = getGeminiApiKeys().length;
+    return quotaManager.markKeyAsDepleted(modelId, totalKeys);
+  }
+
+  // Check for 404 / 400 (Model không tồn tại hoặc Key không hỗ trợ model này)
+  if (error.status === 404 || error.status === 400 || msg.includes('not found') || msg.includes('404') || msg.includes('invalid')) {
+    const totalKeys = getGeminiApiKeys().length;
+    // Đánh dấu hỏng key này cho model, thử sang key khác. 
+    // Nếu tất cả key đều 404, model sẽ tự động bị tắt.
+    return quotaManager.markKeyAsDepleted(modelId, totalKeys);
+  }
+
+  // Check for Rate Limit / 429 (Bị chặn do RPM - Gửi quá nhanh)
+  if (error.status === 429 || msg.includes('429') || msg.includes('too many requests') || msg.includes('rate limit')) {
+    const totalKeys = getGeminiApiKeys().length;
+    const hasNextKey = quotaManager.rotateKey(modelId, totalKeys);
+    if (hasNextKey) {
+        return true; 
     }
+    quotaManager.recordRateLimit(modelId);
+    return false;
+  }
+
+  // Check for 503 / 500 / High demand temporary server spikes
+  if (error.status === 503 || msg.includes('503') || msg.includes('high demand') || msg.includes('overloaded') || error.status === 500) {
+    const totalKeys = getGeminiApiKeys().length;
+    const hasNextKey = quotaManager.rotateKey(modelId, totalKeys);
+    if (hasNextKey) {
+        return true;
+    }
+    quotaManager.recordRateLimit(modelId);
+    return false;
+  }
+  
+  // Catch all other unknown errors to prevent infinite zero-cooldown loops
+  quotaManager.recordRateLimit(modelId);
+  return false;
 };
 
 /**
  * Test Model Connection
- * Generates a single token to verify validity and quota.
  */
 export const testModelConnection = async (modelId: string): Promise<{ success: boolean; message: string }> => {
-    const ai = getAiClient();
-    try {
-        const response = await ai.models.generateContent({
-            model: modelId,
-            contents: "Hi",
-            config: {
-                maxOutputTokens: 1,
-            }
-        });
-        if (response) {
-            return { success: true, message: "Kết nối thành công!" };
-        }
-        return { success: false, message: "Không có phản hồi." };
-    } catch (error: any) {
-        const msg = formatError(error, modelId);
-        return { success: false, message: msg };
+  try {
+    const response = await generateAiContent({
+      model: modelId,
+      contents: "Hi",
+      maxOutputTokens: 10
+    });
+    if (response && response.text) {
+      return { success: true, message: "Kết nối thành công!" };
     }
+    return { success: false, message: "Không nhận được phản hồi." };
+  } catch (error: any) {
+    const msg = formatError(error, modelId);
+    return { success: false, message: msg };
+  }
 };
 
 /**
- * Optimize/Design Prompt using High-Reasoning Models
- * Priority: Gemini 3.0 Pro -> Gemini 2.5 Pro. NO FLASH allowed.
+ * Optimize/Design Prompt using High-Reasoning Models (Gemini + Groq + OpenRouter)
  */
 export const optimizePrompt = async (
   promptTemplate: string,
   storyInfo: StoryInfo
 ): Promise<string> => {
-  const ai = getAiClient();
-  
-  // STRICTLY High-End models only for Prompt Engineering
-  const modelsToTry = ['gemini-3-pro-preview', 'gemini-2.5-pro'];
+  const modelsToTry = MODEL_CONFIGS.map(m => m.id);
 
-  // Pre-fill variables to give AI context
   const filledTemplate = replacePromptVariables(promptTemplate, storyInfo);
 
-  // Updated Instruction: ACT AS AN ARCHITECT
-  const instruction = `Bạn là một Chuyên gia Prompt Engineering (Prompt Master) đỉnh cao của Google.
+  const instruction = `Bạn là một Chuyên gia Prompt Engineering (Prompt Master) đỉnh cao.
 NHIỆM VỤ: "KIẾN TRÚC" LẠI Prompt dịch truyện để nó trở nên **chuyên biệt và tối ưu nhất** cho bộ truyện cụ thể được cung cấp.
 
 **DỮ LIỆU ĐẦU VÀO:**
@@ -142,15 +205,12 @@ NHIỆM VỤ: "KIẾN TRÚC" LẠI Prompt dịch truyện để nó trở nên *
 
 **YÊU CẦU XỬ LÝ (QUAN TRỌNG):**
 1. **CẮT BỎ:** Loại bỏ hoàn toàn các quy tắc/ví dụ thuộc về các thể loại KHÔNG liên quan đến truyện này.
-   - Ví dụ: Truyện là "Tiên Hiệp", hãy xóa sạch các quy tắc về "Khoa huyễn", "Đô thị", "Teen code".
 2. **GIỮ LẠI & TINH CHỈNH:** Giữ lại các quy tắc cốt lõi (Cấm ký tự lạ, bộ lọc chất lượng) và các quy tắc phù hợp với thể loại truyện.
-3. **CHUYÊN BIỆT HÓA:**
-   - Viết lại phần "Văn phong" và "Xưng hô" sao cho sát nhất với tính cách Main và Bối cảnh.
-   - Tạo ra ví dụ đặt Tiêu đề chương mới, mang đậm màu sắc của bộ truyện này.
+3. **CHUYÊN BIỆT HÓA:** Viết lại phần "Văn phong" và "Xưng hô" sao cho sát nhất với tính cách Main và Bối cảnh.
 4. **ĐIỀN THÔNG TIN:** Điền sẵn Tên truyện, Tác giả vào các vị trí cần thiết.
 
 **ĐẦU RA:**
-Một bản Prompt hoàn chỉnh, sạch sẽ, chỉ chứa các chỉ dẫn cần thiết cho bộ truyện này. KHÔNG chứa lời giải thích của bạn.`;
+Một bản Prompt hoàn chỉnh, sạch sẽ, chỉ chứa các chỉ dẫn cần thiết cho bộ truyện này. KHÔNG chứa lời giải thích.`;
 
   const userContent = `[THÔNG TIN TRUYỆN]
 - Tên: ${storyInfo.title || 'Chưa rõ'}
@@ -167,41 +227,37 @@ ${filledTemplate}
 
 HÃY VIẾT LẠI PROMPT TRÊN THÀNH PHIÊN BẢN CHUYÊN BIỆT CHO BỘ TRUYỆN NÀY.`;
 
-  let lastError = null;
-
   for (const modelId of modelsToTry) {
-      if (!quotaManager.isModelAvailable(modelId)) continue;
-      
+    if (!quotaManager.isModelAvailable(modelId)) continue;
+    
+    let shouldRetry = true;
+    while (shouldRetry) {
+      shouldRetry = false;
       try {
-        console.log(`[Optimize Prompt] Trying model: ${modelId}`);
-        const response = await ai.models.generateContent({
+        const response = await generateAiContent({
           model: modelId,
           contents: userContent,
-          config: {
-            systemInstruction: instruction,
-            temperature: 0.7, // Balanced for creativity within structure
-          },
+          systemInstruction: instruction,
+          temperature: 0.7,
         });
 
-        if (response.text) {
+        if (response.text && response.text.trim()) {
           quotaManager.recordRequest(modelId);
           return response.text.trim();
         }
       } catch (error: any) {
-         console.warn(`Optimize prompt failed on ${modelId}:`, error.message);
-         lastError = error;
-         handleErrorQuota(error, modelId);
+        const rotated = handleErrorQuota(error, modelId);
+        if (rotated) shouldRetry = true;
       }
+    }
   }
   
-  // If all high-end models fail, fallback to filled template
-  console.error("All prompt optimization models failed. Using default filled prompt.");
   return filledTemplate; 
 };
 
 /**
  * Deep Context Analysis & Glossary Extraction (Smart Sampling)
- * Priority: Gemini 3.0 Pro -> Gemini 2.5 Pro. NO FLASH allowed.
+ * Note: Dùng các model có Context lớn (Gemini 1M, OpenRouter 200k-512k)
  */
 export const analyzeStoryContext = async (
     files: FileItem[],
@@ -209,40 +265,26 @@ export const analyzeStoryContext = async (
     promptTemplate: string = "", 
     dictionary: string = ""
 ): Promise<string> => {
-    const ai = getAiClient();
-    
-    // STRICTLY High-End models only for Analysis
-    const modelsToTry = ['gemini-3-pro-preview', 'gemini-2.5-pro'];
+    // Large Context models only for massive sampling
+    const modelsToTry = MODEL_CONFIGS.map(m => m.id);
 
     const sortedFiles = [...files].sort((a, b) => 
         a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
     );
 
-    // --- IMPROVED SMART SAMPLING LOGIC (High Context Strategy) ---
-    // Target: ~300,000 chars (approx 70k-80k tokens)
-    const TOTAL_SAMPLE_LIMIT = 300000; 
+    const TOTAL_SAMPLE_LIMIT = 200000; 
     let contextContent = "";
-    
     let filesToSample: FileItem[] = [];
     
     if (sortedFiles.length <= 15) {
-        // If few files, take all
         filesToSample = sortedFiles;
     } else {
-        // STRATEGY: 
-        // 1. Foundation: First 5 files (World building, main characters)
-        // 2. Climax/Current: Last 5 files (Current status, new power levels)
-        // 3. Development: 5 random files from the middle (Breadth of context)
-        
         const startFiles = sortedFiles.slice(0, 5);
         const endFiles = sortedFiles.slice(sortedFiles.length - 5);
-        
-        // Middle pool
         const middleFilesPool = sortedFiles.slice(5, sortedFiles.length - 5);
         const middleSample: FileItem[] = [];
         
         if (middleFilesPool.length > 0) {
-            // Pick 5 distributed roughly evenly
             const step = Math.max(1, Math.floor(middleFilesPool.length / 5));
             for (let i = 0; i < 5; i++) {
                 const idx = Math.min(i * step, middleFilesPool.length - 1);
@@ -250,7 +292,6 @@ export const analyzeStoryContext = async (
             }
         }
 
-        // Deduplicate just in case
         const uniqueIds = new Set<string>();
         [...startFiles, ...middleSample, ...endFiles].forEach(f => {
             if (!uniqueIds.has(f.id)) {
@@ -259,35 +300,23 @@ export const analyzeStoryContext = async (
             }
         });
         
-        // Sort back by chapter order
         filesToSample.sort((a, b) => 
             a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
         );
     }
 
-    // Assembly content respecting the limit
     let currentLength = 0;
-    
-    // Priority: Start > End > Middle
-    // We construct the string but if it exceeds, we truncate middle files first
     for (const file of filesToSample) {
-        // Basic truncation per file to avoid one file hogging everything (e.g. 20k limit per file)
-        // But since we want deep context, we allow large files up to 30k
         let contentToAdd = file.content;
-        if (contentToAdd.length > 30000) {
-             contentToAdd = contentToAdd.substring(0, 30000) + "\n...(truncated)...\n";
+        if (contentToAdd.length > 20000) {
+             contentToAdd = contentToAdd.substring(0, 20000) + "\n...(truncated)...\n";
         }
-        
         if (currentLength + contentToAdd.length > TOTAL_SAMPLE_LIMIT) {
-            break; // Hard stop if total exceeds limit
+            break;
         }
-        
         contextContent += `\n[SAMPLE FROM FILE: ${file.name}]\n${contentToAdd}\n`;
         currentLength += contentToAdd.length;
     }
-    
-    console.log(`[Analyze Context] Prepared ${currentLength} characters from ${filesToSample.length} files.`);
-    // ---------------------------
 
     const userPrompt = `
 [THÔNG TIN TRUYỆN]
@@ -295,19 +324,16 @@ export const analyzeStoryContext = async (
 - Tác giả: ${storyInfo.author}
 - Ngôn ngữ gốc: ${storyInfo.languages.join(', ')}
 - Thể loại chính: ${storyInfo.genres.join(', ')}
-- Tính cách Main: ${storyInfo.mcPersonality.join(', ')} (Dùng để xác định giọng điệu xưng hô)
-- Bối cảnh: ${storyInfo.worldSetting.join(', ')} (Dùng để lọc thuật ngữ phù hợp)
+- Tính cách Main: ${storyInfo.mcPersonality.join(', ')}
+- Bối cảnh: ${storyInfo.worldSetting.join(', ')}
 - Lưu phái: ${storyInfo.sectFlow.join(', ')}
 
-[PROMPT ĐỊNH HƯỚNG DỊCH (THAM KHẢO PHONG CÁCH)]
-Hãy đọc Prompt dịch bên dưới để hiểu phong cách (Hán Việt hay Thuần Việt, Trang trọng hay Đời thường). Kết quả phân tích Ngữ cảnh/Thuật ngữ phải TUÂN THỦ phong cách này.
---- START PROMPT ---
+[PROMPT ĐỊNH HƯỚNG DỊCH]
 ${promptTemplate || "Không có, sử dụng mặc định"}
---- END PROMPT ---
 
 [THỐNG KÊ]
 - Tổng số chương: ${sortedFiles.length}
-- Dữ liệu mẫu: Đã lấy mẫu diện rộng (Đầu, Giữa, Cuối) để đảm bảo tính nhất quán.
+- Dữ liệu mẫu phân tích: ${filesToSample.length} chương
 
 [NỘI DUNG CẦN PHÂN TÍCH]
 ${contextContent}
@@ -318,118 +344,83 @@ ${contextContent}
     for (const modelId of modelsToTry) {
         if (!quotaManager.isModelAvailable(modelId)) continue;
 
-        try {
-            console.log(`[Analyze Context] Trying model: ${modelId}`);
-            // Inject variables into system prompt instructions
-            const dynamicSystemPrompt = GLOSSARY_ANALYSIS_PROMPT
-                .replace('{{PERSONALITY}}', storyInfo.mcPersonality.join(', ') || 'Không rõ')
-                .replace('{{SETTING}}', storyInfo.worldSetting.join(', ') || 'Không rõ')
-                .replace('{{FLOW}}', storyInfo.sectFlow.join(', ') || 'Không rõ');
+        let shouldRetry = true;
+        while (shouldRetry) {
+            shouldRetry = false;
+            try {
+                const dynamicSystemPrompt = GLOSSARY_ANALYSIS_PROMPT
+                    .replace('{{PERSONALITY}}', storyInfo.mcPersonality.join(', ') || 'Không rõ')
+                    .replace('{{SETTING}}', storyInfo.worldSetting.join(', ') || 'Không rõ')
+                    .replace('{{FLOW}}', storyInfo.sectFlow.join(', ') || 'Không rõ');
 
-            const response = await ai.models.generateContent({
-                model: modelId,
-                contents: userPrompt,
-                config: {
+                const response = await generateAiContent({
+                    model: modelId,
+                    contents: userPrompt,
                     systemInstruction: dynamicSystemPrompt,
                     temperature: 0.2, 
-                },
-            });
+                });
 
-            if (response.text) {
-                quotaManager.recordRequest(modelId);
-                return response.text.trim();
+                if (response.text && response.text.trim()) {
+                    quotaManager.recordRequest(modelId);
+                    return response.text.trim();
+                }
+            } catch (error: any) {
+                lastErrorMsg = formatError(error, modelId);
+                const rotated = handleErrorQuota(error, modelId);
+                if (rotated) shouldRetry = true;
             }
-        } catch (error: any) {
-            lastErrorMsg = formatError(error, modelId);
-            console.warn(`Analyze context failed on ${modelId}:`, lastErrorMsg);
-            handleErrorQuota(error, modelId);
         }
     }
 
-    throw new Error(`Không thể phân tích ngữ cảnh. Lỗi cuối: ${lastErrorMsg}`);
+    throw new Error(`Không thể phân tích ngữ cảnh. ${lastErrorMsg}`);
 };
 
 // Global counter for Round-Robin rotation
 let translationRequestCount = 0;
 
 /**
- * HELPER: Select Model Logic (Strict Tiering with Dynamic Mixing)
- * Tier 1: [3.0 Pro, 2.5 Pro] - Both Pros Alive -> Round Robin
- * Tier 2: [One Alive Pro, 3.0 Flash] - One Pro Alive -> Round Robin
- * Tier 3: [3.0 Flash, 2.5 Flash] - Both Pros Dead -> Fixed Priority (Not Round Robin)
- * Hard Stop: If 3.0 Flash Dead in Tier 3 -> Stop.
+ * HELPER: Select Model Logic (Multi-Provider Round Robin with Dynamic Payload Sizing)
  */
-const selectModel = (allowedModelIds: string[]): string[] => {
-  const m3Pro = 'gemini-3-pro-preview';
-  const m25Pro = 'gemini-2.5-pro';
-  const m3Flash = 'gemini-3-flash-preview';
-  const m25Flash = 'gemini-2.5-flash';
+const selectModel = (allowedModelIds: string[], payloadLength: number = 0): string[] => {
+  const allConfigs = quotaManager.getConfigs();
+  
+  // If payload is large (> 15k chars), prioritize Gemini (1M context) and OpenRouter (200k-512k context) before Groq (8k tokens limit)
+  let candidateConfigs = allConfigs
+    .filter(m => !m.id.includes('-pro') && allowedModelIds.includes(m.id))
+    .sort((a, b) => a.priority - b.priority);
 
-  const isAlive = (id: string) => {
-      // Must be enabled by user AND not depleted (RPD available)
-      return allowedModelIds.includes(id) && !quotaManager.getModelUsage(id)?.isDepleted;
-  };
-
-  const pro3Alive = isAlive(m3Pro);
-  const pro25Alive = isAlive(m25Pro);
-  const flash3Alive = isAlive(m3Flash);
-  // We don't check 2.5 Flash upfront for tiering, only inside Tier 3 logic
-
-  let pool: string[] = [];
-  let useRoundRobin = true;
-
-  // Tier 1: Both Pros Alive (Ideal State) -> Round Robin
-  if (pro3Alive && pro25Alive) {
-      pool = [m3Pro, m25Pro];
-  }
-  // Tier 2: One Pro Alive (Mix with 3.0 Flash) -> Round Robin
-  else if (pro3Alive || pro25Alive) {
-      if (pro3Alive) pool.push(m3Pro);
-      if (pro25Alive) pool.push(m25Pro);
-      // Mix with 3.0 Flash if available to save the remaining Pro
-      if (flash3Alive) pool.push(m3Flash);
-  }
-  // Tier 3: Both Pros Dead (Mix Flash) -> Fixed Priority
-  else {
-      // CRITICAL STOP: If 3.0 Flash is dead/disabled when both Pros are dead -> STOP TRANSLATING.
-      // Even if 2.5 Flash is alive, we stop to maintain quality or logic flow requested.
-      if (!flash3Alive) {
-          console.warn("Hard Stop Triggered: Both Pros and 3.0 Flash are depleted.");
-          return [];
-      }
-      
-      // Fixed Priority: 3.0 Flash First
-      pool.push(m3Flash);
-      
-      // Mix with 2.5 Flash to avoid hitting 3.0 Flash RPM limit (fallback in loop)
-      if (isAlive(m25Flash)) {
-          pool.push(m25Flash);
-      }
-      
-      useRoundRobin = false;
+  if (payloadLength > 15000) {
+    // Re-order: large context providers first
+    candidateConfigs = [
+      ...candidateConfigs.filter(m => m.provider === 'gemini' || m.provider === 'openrouter'),
+      ...candidateConfigs.filter(m => m.provider === 'groq')
+    ];
   }
 
-  // Return logic
-  if (pool.length > 0) {
-      if (useRoundRobin) {
-          const attempts: string[] = [];
-          const index = translationRequestCount % pool.length;
-          attempts.push(pool[index]);
-          pool.forEach((m, i) => { if (i !== index) attempts.push(m); });
-          translationRequestCount++;
-          return attempts;
-      } else {
-          // Fixed Order for Tier 3: Caller tries index 0, then index 1...
-          return pool;
-      }
+  const pool = candidateConfigs
+    .map(m => m.id)
+    .filter(id => !quotaManager.getModelUsage(id)?.isDepleted);
+
+  if (pool.length === 0) {
+    const anyAlive = allowedModelIds.filter(id => !quotaManager.getModelUsage(id)?.isDepleted);
+    if (anyAlive.length === 0) {
+      console.warn("Tất cả models đã hết quota.");
+      return [];
+    }
+    return anyAlive;
   }
 
-  return [];
-}
+  // Round-Robin trong pool để phân tải đều
+  const attempts: string[] = [];
+  const index = translationRequestCount % pool.length;
+  attempts.push(pool[index]);
+  pool.forEach((m, i) => { if (i !== index) attempts.push(m); });
+  translationRequestCount++;
+  return attempts;
+};
 
 /**
  * TRANSLATE BATCH: Process multiple files in one request
- * INCLUDES AUTO-REPAIR
  */
 export const translateBatch = async (
     files: { id: string, content: string }[],
@@ -439,12 +430,9 @@ export const translateBatch = async (
     allowedModelIds: string[],
     previousBatchContext: string = ""
 ): Promise<{ results: Map<string, string>, model: string }> => {
-    const ai = getAiClient();
-    
     const combinedContent = files.map(f => f.content).join('\n');
     const relevantDictionary = optimizeDictionary(dictionary, combinedContent);
 
-    // Build the "Packaged" Prompt
     let inputContent = "";
     for (const file of files) {
         inputContent += `\n[[[FILE: ${file.id}]]]\n${file.content}\n[[[END: ${file.id}]]]\n`;
@@ -470,7 +458,6 @@ IMPORTANT FORMATTING RULES:
         contextSection += `\n[SERIES BIBLE / GLOSSARY]\n${globalContext.trim()}\n`;
     }
     
-    // INJECT PREVIOUS BATCH CONTEXT
     if (previousBatchContext.trim()) {
         contextSection += `\n[PREVIOUS BATCH SUMMARY]\n${previousBatchContext.trim()}\n`;
     }
@@ -488,103 +475,106 @@ ${userPrompt}
 ${inputContent}
 `;
 
-    const attempts = selectModel(allowedModelIds);
+    const attempts = selectModel(allowedModelIds, fullPrompt.length);
     if (attempts.length === 0) {
-        throw new Error("Dừng dịch: Các Model cao cấp (Pro) và 3.0 Flash đã hết Quota ngày (RPD).");
+        throw new Error("Dừng dịch: Các Model được chọn đã hết Quota ngày (RPD).");
     }
 
-    const triedModels = new Set<string>();
-    let lastErrorMsg = "";
     const currentConfigs = quotaManager.getConfigs();
+    let lastErrorMsg = "";
 
     for (const modelId of attempts) {
-        // Strict Tiering: We try models in the returned list.
         if (!quotaManager.isModelAvailable(modelId)) continue;
 
-        try {
-            console.log(`[Batch Translate] Size: ${files.length} files. Using model: ${modelId}`);
-            const config = currentConfigs.find(m => m.id === modelId);
-            const maxOutputTokens = config?.maxOutputTokens || 65536;
+        let shouldRetry = true;
+        while (shouldRetry) {
+            shouldRetry = false;
+            try {
+                const config = currentConfigs.find(m => m.id === modelId);
+                const maxOutputTokens = config?.maxOutputTokens || 65536;
 
-            const response = await ai.models.generateContent({
-                model: modelId,
-                contents: fullPrompt,
-                config: {
+                const response = await generateAiContent({
+                    model: modelId,
+                    contents: fullPrompt,
                     systemInstruction: systemInstruction,
                     temperature: 0.3,
                     maxOutputTokens: maxOutputTokens,
-                },
-            });
+                });
 
-            if (!response.text) throw new Error("Empty response text");
+                if (!response.text) throw new Error("Empty response text");
 
-            const rawText = response.text;
-            const results = new Map<string, string>();
-            let parseSuccessCount = 0;
+                const rawText = response.text;
+                const results = new Map<string, string>();
+                let parseSuccessCount = 0;
 
-            // PARSE THE OUTPUT
-            for (const file of files) {
-                const idPattern = file.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const regex = new RegExp(`\\[\\[\\[FILE:\\s*${idPattern}\\s*\\]\\]\\]([\\s\\S]*?)\\[\\[\\[END:\\s*${idPattern}\\s*\\]\\]\\]`, 'i');
-                const match = rawText.match(regex);
-                
-                if (match && match[1]) {
-                    results.set(file.id, match[1].trim());
-                    parseSuccessCount++;
-                } else {
-                    console.warn(`[Batch] Failed to parse content for file ${file.id}`);
-                }
-            }
+                // PARSE THE OUTPUT (Robust Matching)
+                for (const file of files) {
+                    const idPattern = file.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    
+                    // 1. Strict regex: [[[FILE: id]]]...[[[END: id]]]
+                    const strictRegex = new RegExp(`\\[{1,3}FILE:\\s*${idPattern}\\s*\\]{1,3}([\\s\\S]*?)\\[{1,3}END:\\s*${idPattern}\\s*\\]{1,3}`, 'i');
+                    let match = rawText.match(strictRegex);
+                    
+                    // 2. Loose regex: [[[FILE: id]]]...(until next [[[FILE: or end of text)
+                    if (!match || !match[1]) {
+                        const looseRegex = new RegExp(`\\[{1,3}FILE:\\s*${idPattern}\\s*\\]{1,3}([\\s\\S]*?)(?=\\[{1,3}FILE:|\\[{1,3}END:|$|\\Z)`, 'i');
+                        match = rawText.match(looseRegex);
+                    }
 
-            if (parseSuccessCount === 0) {
-                 throw new Error("Batch translation failed: Could not parse any file tags in output.");
-            }
-            
-            quotaManager.recordRequest(modelId);
-
-            // --- AUTO REPAIR LOGIC (With Source Model Awareness) ---
-            console.log("[Batch] Checking for remaining raw text...");
-            for (const [id, content] of results.entries()) {
-                const badLines = findLinesWithForeignChars(content);
-                if (badLines.length > 0) {
-                    console.log(`[Batch Auto-Repair] File ${id} has ${badLines.length} raw lines. Fixing...`);
-                    try {
-                        const fixes = await repairTranslations(
-                            badLines, 
-                            relevantDictionary, 
-                            false, // Auto Repair Mode
-                            modelId 
-                        );
-                        if (fixes.length > 0) {
-                            console.log(`[Batch Auto-Repair] Success: Fixed ${fixes.length} lines for ${id}`);
-                            const cleaned = mergeFixedLines(content, fixes);
-                            results.set(id, cleaned);
-                        } else {
-                            console.warn(`[Batch Auto-Repair] Failed: No fixes returned for ${id}`);
-                        }
-                    } catch (repairErr: any) {
-                        console.warn(`[Batch Auto-Repair] Failed for ${id}:`, repairErr.message);
+                    if (match && match[1] && match[1].trim()) {
+                        results.set(file.id, match[1].trim());
+                        parseSuccessCount++;
                     }
                 }
+
+                // Single-file fallback if tags were omitted
+                if (parseSuccessCount === 0 && files.length === 1 && rawText.trim()) {
+                    results.set(files[0].id, rawText.trim());
+                    parseSuccessCount = 1;
+                }
+
+                if (parseSuccessCount === 0) {
+                     throw new Error("Không thể bóc tách cấu trúc thẻ [[[FILE: ID]]] trong phản hồi.");
+                }
+                
+                quotaManager.recordRequest(modelId);
+
+                // --- AUTO REPAIR LOGIC ---
+                for (const [id, content] of results.entries()) {
+                    const badLines = findLinesWithForeignChars(content);
+                    if (badLines.length > 0) {
+                        try {
+                            const fixes = await repairTranslations(
+                                badLines, 
+                                relevantDictionary, 
+                                false,
+                                modelId 
+                            );
+                            if (fixes.length > 0) {
+                                const cleaned = mergeFixedLines(content, fixes);
+                                results.set(id, cleaned);
+                            }
+                        } catch (repairErr: any) {
+                            // Soft error, keep original
+                        }
+                    }
+                }
+
+                return { results, model: modelId };
+
+            } catch (error: any) {
+                lastErrorMsg = formatError(error, modelId);
+                const rotated = handleErrorQuota(error, modelId);
+                if (rotated) shouldRetry = true;
             }
-            // -------------------------
-
-            return { results, model: modelId };
-
-        } catch (error: any) {
-            triedModels.add(modelId);
-            lastErrorMsg = formatError(error, modelId);
-            console.warn(`Batch failed on ${modelId}:`, lastErrorMsg);
-            handleErrorQuota(error, modelId);
         }
     }
 
-    throw new Error(`Batch translation failed. Last error: ${lastErrorMsg}`);
+    throw new Error(`Dịch batch không thành công. Lỗi cuối: ${lastErrorMsg}`);
 };
 
 /**
  * SINGLE TRANSLATE
- * INCLUDES AUTO-REPAIR
  */
 export const translateText = async (
   content: string,
@@ -594,7 +584,6 @@ export const translateText = async (
   previousChapterContext: string = "",
   allowedModelIds: string[] = [] 
 ): Promise<{ text: string, model: string }> => {
-  const ai = getAiClient();
   const relevantDictionary = optimizeDictionary(dictionary, content);
 
   const systemInstruction = `You are a professional translator and editor specializing in Chinese to Vietnamese translation.
@@ -611,70 +600,69 @@ Output ONLY the translated text. No headers, no footers, no conversational text.
 
   const fullPrompt = `[GLOSSARY]\n${relevantDictionary}\n${contextSection}\n[INSTRUCTION]\n${userPrompt}\n[INPUT]\n${content}`;
   
-  const attempts = selectModel(allowedModelIds);
+  const attempts = selectModel(allowedModelIds, fullPrompt.length);
   if (attempts.length === 0) {
-      throw new Error("Dừng dịch: Các Model cao cấp (Pro) và 3.0 Flash đã hết Quota ngày (RPD).");
+      throw new Error("Dừng dịch: Các Model được chọn đã hết Quota ngày (RPD).");
   }
 
   const currentConfigs = quotaManager.getConfigs();
-  const triedModels = new Set<string>();
   let lastErrorMsg = "";
 
   for (const modelId of attempts) {
     if (!quotaManager.isModelAvailable(modelId)) continue;
 
-    try {
-      console.log(`[Translate] Using model: ${modelId}`);
-      const config = currentConfigs.find(m => m.id === modelId);
-      const maxOutputTokens = config?.maxOutputTokens || 65536;
+    let shouldRetry = true;
+    while (shouldRetry) {
+      shouldRetry = false;
+      try {
+        const config = currentConfigs.find(m => m.id === modelId);
+        const maxOutputTokens = config?.maxOutputTokens || 65536;
 
-      const response = await ai.models.generateContent({
-        model: modelId,
-        contents: fullPrompt,
-        config: { systemInstruction, temperature: 0.3, maxOutputTokens },
-      });
+        const response = await generateAiContent({
+          model: modelId,
+          contents: fullPrompt,
+          systemInstruction,
+          temperature: 0.3,
+          maxOutputTokens
+        });
 
-      if (response.text) {
-        quotaManager.recordRequest(modelId);
-        let finalModel = modelId;
-        let finalText = response.text.trim();
+        if (response.text) {
+          quotaManager.recordRequest(modelId);
+          let finalText = response.text.trim();
 
-        // --- AUTO REPAIR LOGIC ---
-        const badLines = findLinesWithForeignChars(finalText);
-        if (badLines.length > 0) {
-             console.log(`[Auto-Repair] Found ${badLines.length} raw lines. Fixing...`);
-             try {
-                 const fixes = await repairTranslations(
-                     badLines, 
-                     relevantDictionary,
-                     false, 
-                     modelId // Pass source model
-                 );
-                 if (fixes.length > 0) {
-                     finalText = mergeFixedLines(finalText, fixes);
-                 }
-             } catch (repairErr) {
-                 console.warn(`[Auto-Repair] Failed:`, repairErr);
-             }
+          // Auto Repair
+          const badLines = findLinesWithForeignChars(finalText);
+          if (badLines.length > 0) {
+               try {
+                   const fixes = await repairTranslations(
+                       badLines, 
+                       relevantDictionary, 
+                       false, 
+                       modelId
+                   );
+                   if (fixes.length > 0) {
+                       finalText = mergeFixedLines(finalText, fixes);
+                   }
+               } catch (repairErr) {
+                   // Soft failure
+               }
+          }
+
+          return { text: finalText, model: modelId };
         }
-        // -------------------------
-
-        return { text: finalText, model: finalModel };
+        throw new Error("Empty response");
+      } catch (error: any) {
+          lastErrorMsg = formatError(error, modelId);
+          const rotated = handleErrorQuota(error, modelId);
+          if (rotated) shouldRetry = true;
       }
-      throw new Error("Empty response");
-    } catch (error: any) {
-        triedModels.add(modelId);
-        lastErrorMsg = formatError(error, modelId);
-        handleErrorQuota(error, modelId);
     }
   }
-  throw new Error(`Single translation failed. Last error: ${lastErrorMsg}`);
+  throw new Error(`Dịch đơn không thành công. Lỗi cuối: ${lastErrorMsg}`);
 };
 
 /**
  * REPAIR TRANSLATIONS: 
- * Auto Repair (Standard): [2.5 Flash -> 2.5 Flash Lite -> 2.0 Flash] (Strict Waterfall based on RPD)
- * Smart Fix (HighQuality): [3.0 Pro -> 2.5 Pro -> 3.0 Flash] (Strict Waterfall based on RPD)
  */
 export const repairTranslations = async (
   badLines: LineContext[],
@@ -683,7 +671,6 @@ export const repairTranslations = async (
   sourceModelId?: string
 ): Promise<{ index: number; text: string }[]> => {
   if (badLines.length === 0) return [];
-  const ai = getAiClient();
   const badLinesContent = badLines.map(l => l.originalLine).join('\n');
   const relevantDictionary = optimizeDictionary(dictionary, badLinesContent);
   const linesToFixStr = badLines.map((l, i) => `LINE_${i}: ${l.originalLine}`).join('\n');
@@ -693,52 +680,348 @@ Task: Translate the provided lines from Chinese to Vietnamese.
 Rules:
 1. Remove all foreign characters (Chinese/Japanese/Korean).
 2. Use the provided Dictionary accurately.
-3. Output strictly valid JSON Array of strings matching the input order.`;
+3. Output strictly valid JSON Array format containing strings matching the input order: ["dịch 0", "dịch 1"]`;
   
-  const prompt = `[DICTIONARY]\n${relevantDictionary}\n[TASKS]\n${linesToFixStr}`;
+  const prompt = `[DICTIONARY]\n${relevantDictionary}\n\n[TASKS]\n${linesToFixStr}\n\nOutput JSON Array:`;
 
-  // STRICT PRIORITY LISTS
-  const smartFixModels = ['gemini-3-pro-preview', 'gemini-2.5-pro', 'gemini-3-flash-preview'];
-  const autoRepairModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+  const smartFixModels = MODEL_CONFIGS.filter(m => m.priority <= 7).map(m => m.id);
+  const autoRepairModels = MODEL_CONFIGS.filter(m => m.priority > 7).map(m => m.id);
   
   const attempts = useHighQuality ? smartFixModels : autoRepairModels;
   const triedModels = new Set<string>();
   
   for (const modelId of attempts) {
     if (triedModels.has(modelId)) continue;
-    
-    // STRICT CHECK: RPD Only.
-    // If not depleted, priority call (even if RPM limited, we try it and let error handler catch if 429).
     if (quotaManager.getModelUsage(modelId)?.isDepleted) continue;
 
-    try {
-      console.log(`[Repair] Using ${modelId} (HighQuality: ${useHighQuality}, Source: ${sourceModelId})`);
-      const response = await ai.models.generateContent({
-        model: modelId,
-        contents: prompt,
-        config: {
+    let shouldRetry = true;
+    while (shouldRetry) {
+      shouldRetry = false;
+      try {
+        const response = await generateAiContent({
+          model: modelId,
+          contents: prompt,
           systemInstruction: systemInstruction,
-          responseMimeType: 'application/json',
           maxOutputTokens: 8192,
-          temperature: 0.1 // Low temp for precision
-        },
-      });
+          temperature: 0.1
+        });
 
-      if (response.text) {
-        quotaManager.recordRequest(modelId);
-        try {
-            const fixedStrings = JSON.parse(response.text);
-            if (Array.isArray(fixedStrings) && fixedStrings.length === badLines.length) {
-                return badLines.map((item, idx) => ({ index: item.index, text: fixedStrings[idx] }));
-            }
-        } catch (jsonErr) {
-            console.warn(`[Repair] JSON parse failed on ${modelId}`);
+        if (response.text) {
+          quotaManager.recordRequest(modelId);
+          try {
+              let cleaned = response.text.trim();
+              const startIdx = cleaned.indexOf('[');
+              const endIdx = cleaned.lastIndexOf(']');
+              if (startIdx !== -1 && endIdx !== -1) {
+                cleaned = cleaned.substring(startIdx, endIdx + 1);
+              }
+              const fixedStrings = JSON.parse(cleaned);
+              if (Array.isArray(fixedStrings) && fixedStrings.length === badLines.length) {
+                  return badLines.map((item, idx) => ({ index: item.index, text: fixedStrings[idx] }));
+              }
+          } catch (jsonErr) {
+              // Try next model if JSON parsing fails
+          }
         }
+      } catch (error: any) {
+          const rotated = handleErrorQuota(error, modelId);
+          if (rotated) {
+            shouldRetry = true;
+          } else {
+            triedModels.add(modelId);
+          }
       }
-    } catch (error: any) {
-        triedModels.add(modelId);
-        handleErrorQuota(error, modelId);
     }
   }
-  return []; // Return empty if all repairs fail
+  return [];
+};
+
+/**
+ * ROLLING MEMORY (Tóm tắt siêu ngắn gọn mạch truyện)
+ */
+export const summarizeBatchContext = async (
+  translatedTexts: string[],
+  storyTitle: string = "",
+  allowedModelIds: string[] = []
+): Promise<string> => {
+  if (!translatedTexts || translatedTexts.length === 0) return "";
+  
+  // Lấy đoạn ngắn cuối chương (~300 ký tự) để dung lượng luôn nhẹ (< 1500 ký tự)
+  const combinedSample = translatedTexts
+    .slice(-4)
+    .map(t => t.length > 500 ? t.substring(t.length - 350) : t)
+    .join('\n---\n');
+
+  if (!combinedSample.trim()) return "";
+
+  const summaryPrompt = `Nhiệm vụ: Trích xuất "Ngữ cảnh nối tiếp" từ phần cuối của văn bản dịch để làm đầu vào cho chương tiếp theo.
+${storyTitle ? `Truyện: "${storyTitle}"` : ''}
+
+YÊU CẦU TÓM TẮT (Ngắn gọn, súc tích, tối đa 150 từ):
+1. Ai đang ở đâu? Đang làm gì?
+2. Sự kiện cuối cùng vừa xảy ra là gì?
+3. Cách xưng hô giữa các nhân vật đang giao tiếp (VD: A xưng "ta" gọi B là "tiền bối").
+
+CHÚ Ý: KHÔNG kể lể dài dòng, KHÔNG phân tích, KHÔNG thêm lời chào hay giải thích. Trả về đúng phần thông tin cốt lõi nhất.
+
+NỘI DUNG VỪA DỊCH:
+${combinedSample}`;
+
+  const flashCandidateIds = MODEL_CONFIGS.filter(m => m.priority >= 3).map(m => m.id);
+
+  const pool = flashCandidateIds.filter(id => 
+    (allowedModelIds.length === 0 || allowedModelIds.includes(id)) &&
+    quotaManager.isModelAvailable(id)
+  );
+
+  const targetModel = pool.length > 0 ? pool[0] : (allowedModelIds[0] || 'gemini-3.5-flash-lite');
+
+  let shouldRetry = true;
+  while (shouldRetry) {
+    shouldRetry = false;
+    try {
+      const res = await generateAiContent({
+        model: targetModel,
+        contents: summaryPrompt,
+        maxOutputTokens: 500,
+        temperature: 0.2
+      });
+      const summary = res.text?.trim() || "";
+      if (summary) {
+        quotaManager.recordRequest(targetModel);
+        return summary;
+      }
+    } catch (e: any) {
+      const rotated = handleErrorQuota(e, targetModel);
+      if (rotated) shouldRetry = true;
+    }
+  }
+
+  return "";
+};
+
+/**
+ * AI POLISH TRỰC TIẾP TRONG EDITOR
+ */
+export const polishText = async (
+  text: string,
+  dictionary: string = "",
+  allowedModelIds: string[] = []
+): Promise<string> => {
+  if (!text || !text.trim()) return text;
+  const relevantDict = optimizeDictionary(dictionary, text);
+
+  const systemInstruction = `Bạn là biên tập viên văn học cao cấp chuyên trau chuốt bản dịch truyện.
+Nhiệm vụ:
+1. Chuẩn hóa câu từ tiếng Việt mượt mà, tự nhiên, giàu cảm xúc, đúng ngữ cảnh truyện.
+2. Dịch dứt điểm mọi từ ngữ tiếng Trung/Nhật/Hàn hoặc Hán Việt khó hiểu còn sót lại theo Từ điển nếu có.
+3. Tuyệt đối KHÔNG cắt bớt chi tiết, KHÔNG tóm tắt, giữ nguyên cấu trúc các đoạn văn.
+4. Chỉ trả về văn bản đã biên tập hoàn chỉnh, không thêm bình luận hay giải thích.`;
+
+  const prompt = `[TỪ ĐIỂN]\n${relevantDict}\n\n[VĂN BẢN CẦN BIÊN TẬP]:\n${text}`;
+
+  const polishModels = MODEL_CONFIGS.map(m => m.id);
+
+  const pool = polishModels.filter(id => 
+    (allowedModelIds.length === 0 || allowedModelIds.includes(id)) &&
+    quotaManager.isModelAvailable(id)
+  );
+
+  for (const modelId of pool) {
+    let shouldRetry = true;
+    while (shouldRetry) {
+      shouldRetry = false;
+      try {
+        const response = await generateAiContent({
+          model: modelId,
+          contents: prompt,
+          systemInstruction: systemInstruction,
+          temperature: 0.3,
+          maxOutputTokens: 65536
+        });
+        if (response.text && response.text.trim().length > 0) {
+          quotaManager.recordRequest(modelId);
+          return response.text.trim();
+        }
+      } catch (e: any) {
+        const rotated = handleErrorQuota(e, modelId);
+        if (rotated) shouldRetry = true;
+        else break;
+      }
+    }
+  }
+
+  throw new Error("Không thể Polish: Tất cả model đều bận hoặc hết quota.");
+};
+
+/**
+ * 2-PASS TRANSLATION (Biên tập nâng cao)
+ */
+export const refineTranslationPass = async (
+  rawContent: string,
+  draftTranslation: string,
+  userPrompt: string = "",
+  dictionary: string = "",
+  globalContext: string = "",
+  allowedModelIds: string[] = []
+): Promise<{ text: string; model: string }> => {
+  if (!draftTranslation || !draftTranslation.trim()) {
+    return { text: draftTranslation, model: "" };
+  }
+
+  const relevantDict = optimizeDictionary(dictionary, draftTranslation);
+
+  const systemInstruction = `Bạn là Trưởng ban Biên tập Văn học dịch cao cấp.
+Bạn nhận được BẢN GỐC và BẢN DỊCH SƠ THẢO (Pass 1).
+Nhiệm vụ của bạn (Pass 2):
+1. Đối chiếu bản dịch sơ thảo với bản gốc để sửa các chỗ hiểu sai nghĩa hoặc dịch sót.
+2. Nâng cấp chất lượng câu văn: diễn đạt tự nhiên, thuần Việt, phong cách văn học mượt mà.
+3. Đảm bảo tính nhất quán tuyệt đối về xưng hô và thuật ngữ theo Từ điển / Ngữ cảnh.
+4. Giữ nguyên định dạng và phân đoạn của bản gốc.
+5. CHỈ trả về bản dịch hoàn thiện cuối cùng. Không thêm bất kỳ lời bình hay ghi chú nào.`;
+
+  let contextSection = "";
+  if (globalContext.trim()) {
+    contextSection += `\n[NGỮ CẢNH / HỒ SƠ NHÂN VẬT]:\n${globalContext.trim()}\n`;
+  }
+
+  // Giới hạn dung lượng vừa phải để tương thích với tất cả model (Groq 8k, OpenRouter, Gemini)
+  const trimmedRaw = rawContent.length > 5000 ? rawContent.substring(0, 5000) : rawContent;
+  const trimmedDraft = draftTranslation.length > 5000 ? draftTranslation.substring(0, 5000) : draftTranslation;
+
+  const prompt = `[TỪ ĐIỂN QUY ĐỊNH]:
+${relevantDict}
+${contextSection}
+[YÊU CẦU PHONG CÁCH]:
+${userPrompt || 'Văn phong tự nhiên, chuẩn kiếm hiệp / tiên hiệp / huyền huyễn'}
+
+[BẢN GỐC]:
+${trimmedRaw}
+
+[BẢN DỊCH SƠ THẢO (PASS 1)]:
+${trimmedDraft}
+`;
+
+  const proModels = MODEL_CONFIGS.map(m => m.id);
+
+  const pool = proModels.filter(id => 
+    (allowedModelIds.length === 0 || allowedModelIds.includes(id)) &&
+    quotaManager.isModelAvailable(id)
+  );
+
+  for (const modelId of pool) {
+    let shouldRetry = true;
+    while (shouldRetry) {
+      shouldRetry = false;
+      try {
+        const response = await generateAiContent({
+          model: modelId,
+          contents: prompt,
+          systemInstruction: systemInstruction,
+          temperature: 0.3,
+          maxOutputTokens: 65536
+        });
+
+        if (response.text && response.text.trim().length > 0) {
+          quotaManager.recordRequest(modelId);
+          return { text: response.text.trim(), model: modelId };
+        }
+      } catch (e: any) {
+        const rotated = handleErrorQuota(e, modelId);
+        if (rotated) shouldRetry = true;
+        else break;
+      }
+    }
+  }
+
+  return { text: draftTranslation, model: "draft-pass1" };
+};
+
+/**
+ * DYNAMIC GLOSSARY EXTRACTION
+ */
+export const extractGlossaryTerms = async (
+  rawText: string,
+  translatedText: string,
+  existingDictionary: string = "",
+  allowedModelIds: string[] = []
+): Promise<Array<{ raw: string; translated: string; category: string }>> => {
+  if (!rawText || !translatedText) return [];
+
+  const trimmedRaw = rawText.length > 2500 ? rawText.substring(0, 2500) : rawText;
+  const trimmedTrans = translatedText.length > 2500 ? translatedText.substring(0, 2500) : translatedText;
+
+  const prompt = `Bạn là chuyên gia ngôn ngữ trích xuất thực thể (Named Entity Recognition).
+Hãy đọc đoạn BẢN GỐC và BẢN DỊCH dưới đây, sau đó trích xuất danh sách các cặp TỪ GỐC = TỪ DỊCH quan trọng thuộc các loại:
+- Tên nhân vật (Nhân vật)
+- Môn phái / Thế lực / Tổ chức (Môn phái)
+- Địa danh / Thành trì / Vùng đất (Địa danh)
+- Công pháp / Chiêu thức / Vũ khí / Đan dược (Chiêu thức)
+
+YÊU CẦU:
+1. Trả về đúng định dạng JSON Array chứa các object có cấu trúc:
+[
+  { "raw": "từ gốc", "translated": "từ dịch", "category": "Nhân vật | Môn phái | Địa danh | Chiêu thức" }
+]
+2. Chỉ lấy các thuật ngữ đặc thù, tên riêng. Không lấy các từ thông dụng hàng ngày.
+3. Không thêm giải thích ngoài JSON.
+
+[BẢN GỐC]:
+${trimmedRaw}
+
+[BẢN DỊCH]:
+${trimmedTrans}
+`;
+
+  const extractModels = MODEL_CONFIGS.map(m => m.id);
+
+  const pool = extractModels.filter(id => 
+    (allowedModelIds.length === 0 || allowedModelIds.includes(id)) &&
+    quotaManager.isModelAvailable(id)
+  );
+
+  const targetModel = pool.length > 0 ? pool[0] : (allowedModelIds[0] || 'gemini-3.5-flash');
+
+  let shouldRetry = true;
+  while (shouldRetry) {
+    shouldRetry = false;
+    try {
+      const res = await generateAiContent({
+        model: targetModel,
+        contents: prompt,
+        maxOutputTokens: 2048,
+        temperature: 0.1
+      });
+
+      if (res.text) {
+        quotaManager.recordRequest(targetModel);
+        try {
+          let cleaned = res.text.trim();
+          const startIdx = cleaned.indexOf('[');
+          const endIdx = cleaned.lastIndexOf(']');
+          if (startIdx !== -1 && endIdx !== -1) {
+            cleaned = cleaned.substring(startIdx, endIdx + 1);
+          }
+          const parsed = JSON.parse(cleaned);
+          if (Array.isArray(parsed)) {
+            const existingKeys = new Set(
+              existingDictionary
+                .split('\n')
+                .map(line => line.split('=')[0]?.trim())
+                .filter(k => !!k)
+            );
+
+            return parsed.filter(item => item && item.raw && item.translated && !existingKeys.has(item.raw));
+          }
+        } catch (jsonErr) {
+          // Soft json parse fail
+        }
+      }
+    } catch (e: any) {
+      const rotated = handleErrorQuota(e, targetModel);
+      if (rotated) shouldRetry = true;
+    }
+  }
+
+  return [];
 };

@@ -496,50 +496,20 @@ YÊU CẦU ĐẶC BIỆT:
     }
 ];
 
-export const GLOSSARY_ANALYSIS_PROMPT = `**PROMPT: LẬP HỒ SƠ PHÂN TÍCH VĂN HỌC (SERIES BIBLE)**
+export const GLOSSARY_ANALYSIS_PROMPT = `Bạn là Trợ lý AI chuyên phân tích ngữ cảnh truyện (Tiên hiệp, Huyền huyễn, Đô thị...).
+Nhiệm vụ của bạn là đọc các chương truyện mẫu và tóm tắt những yếu tố CỐT LÕI NHẤT để giúp AI khác dịch chính xác ở các chương sau.
 
-**VAI TRÒ:** Bạn là một Nhà Phê Bình Văn Học và Chuyên Gia Ngôn Ngữ học (Linguist Expert) hàng đầu.
-**NHIỆM VỤ:** Đọc lượng lớn văn bản mẫu được cung cấp từ một bộ tiểu thuyết, phân tích sâu và trích xuất ra một bản "Series Bible" (Kinh Thánh Của Bộ Truyện) để định hướng cho việc dịch thuật nhất quán từ đầu đến cuối.
+Yêu cầu xuất ra định dạng văn bản ngắn gọn, rõ ràng, bao gồm:
+1. Bối Cảnh Hiện Tại: (Nơi chốn, tình huống chính đang diễn ra).
+2. Nhân Vật Quan Trọng: (Tên, giới tính, tính cách, cách xưng hô với nhau).
+3. Thuật Ngữ Đặc Thù: (Tên chiêu thức, bảo vật, tổ chức, cảnh giới - nếu có).
 
-**DỮ LIỆU ĐẦU VÀO:**
-- Prompt Dịch (Để hiểu đích đến của phong cách).
-- Các chương mẫu: Đầu truyện (Thiết lập thế giới), Giữa truyện (Phát triển), Cuối truyện (Hiện tại).
-- Metadata: Thể loại, Tính cách Main...
+Dữ liệu tham khảo (Nếu có):
+- Tính cách Main: {{PERSONALITY}}
+- Bối cảnh: {{SETTING}}
+- Lưu phái: {{FLOW}}
 
-**YÊU CẦU PHÂN TÍCH & ĐẦU RA (Output Format):**
-Hãy trả về kết quả theo cấu trúc Markdown sau. Ngắn gọn, súc tích, đi thẳng vào vấn đề.
-
----
-### 1. PHÂN TÍCH VĂN PHONG (TONE & STYLE)
-*   **Nhịp điệu:** (VD: Nhanh, dồn dập hay Chậm rãi, miêu tả kỹ?)
-*   **Mức độ Hán Việt:** (VD: Sử dụng dày đặc các từ Hán Việt cổ hay dùng ngôn ngữ hiện đại, bình dân?)
-*   **Sắc thái chủ đạo:** (VD: Hài hước, Dark/U ám, hay Trang trọng/Bi tráng?)
-*   **Hướng dẫn dịch:** Đưa ra 1 chỉ thị cụ thể cho AI dịch thuật về cách hành văn. (VD: "Hãy dịch với giọng văn bề trên, ngạo nghễ, sử dụng nhiều từ ngữ cổ trang.")
-
-### 2. MA TRẬN NHÂN VẬT (CHARACTER MATRIX)
-*Phân tích các nhân vật chính/phụ xuất hiện nhiều.*
-*   **[Tên Gốc] -> [Tên Dịch Chuẩn] ([Giới tính])**: [Vai trò ngắn gọn].
-    *   *Tính cách:* (VD: Lạnh lùng, vô sỉ, ngây thơ...)
-    *   *Xưng hô (Pronouns):* Xác định rõ ngôi xưng hô dựa trên quan hệ.
-        *   Với người trên/người lạ: (VD: Tại hạ - Các hạ / Con - Người)
-        *   Với kẻ thù: (VD: Ta - Nàng / Bổn tọa - Ngươi)
-        *   Với người thân/người yêu: (VD: Ta - Nàng / Anh - Em)
-
-### 3. TỪ ĐIỂN THUẬT NGỮ (GLOSSARY)
-*Trích xuất các thuật ngữ đặc thù lặp lại nhiều lần (Cấp độ tu luyện, địa danh, chiêu thức, đơn vị tiền tệ).*
-[Gốc] = [Dịch]
-(VD: 筑基 = Trúc Cơ, 灵石 = Linh Thạch)
-
-### 4. QUY TẮC BẤT BIẾN (HARD RULES)
-*   **Những từ KHÔNG được dịch:** (Nếu có, VD: tên Skill tiếng Anh trong truyện game).
-*   **Các lưu ý đặc biệt khác:** (VD: Tên các chiêu thức phải giữ nguyên Hán Việt 4 chữ).
----
-
-**LƯU Ý:**
-- Chỉ trích xuất thông tin thực sự xuất hiện trong văn bản mẫu.
-- Nếu không chắc chắn về giới tính/quan hệ, hãy ghi chú "Cần kiểm tra lại".
-- Dựa vào [Prompt Dịch] để quyết định văn phong của bản phân tích này.
-`;
+Tuyệt đối KHÔNG dài dòng, KHÔNG giải thích, chỉ cung cấp đúng những thông tin quan trọng nhất để làm ngữ cảnh dịch. Không thêm lời chào hay kết luận.`;
 
 export const DEFAULT_PROMPT = PROMPT_PRESETS[0].content;
 
@@ -1869,54 +1839,53 @@ m=m
 cm=cm
 `;
 
-// Định nghĩa giới hạn (Ước lượng theo Free Tier của Google AI Studio)
+// ============================================================
+// MODEL CONFIGS — Gemini Only
+// Phân theo 3 TIER:
+//   TIER A — Pro / High Reasoning: Phân tích ngữ cảnh, Optimize Prompt, Smart Fix
+//   TIER B — Flash: Dịch chính (nhanh, thông minh, output token cao)
+//   TIER C — Backup & Repair: Dự phòng, Auto Repair (sửa raw, tốc độ cao)
+// ============================================================
 export const MODEL_CONFIGS: ModelQuota[] = [
+  // ── TIER A: PRO (Suy luận sâu, dùng cho phân tích, xử lý thơ/cổ văn khó) ──
   {
-    id: 'gemini-3-pro-preview',
-    name: 'Gemini 3.0 Pro (Mới nhất)',
+    id: 'gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro [Gemini Free - 50 RPD]',
+    provider: 'gemini',
     rpmLimit: 2,
     rpdLimit: 50,
     priority: 1,
     maxOutputTokens: 65536
   },
+
+  // ── TIER B: FLASH (Dịch chính, ổn định, văn phong tự nhiên) ──
   {
-    id: 'gemini-2.5-pro',
-    name: 'Gemini 2.5 Pro (Ổn định)',
-    rpmLimit: 2,
-    rpdLimit: 50,
+    id: 'gemini-2.5-flash',
+    name: 'Gemini 2.5 Flash [Gemini Free - 1000 RPD]',
+    provider: 'gemini',
+    rpmLimit: 10,
+    rpdLimit: 1000,
     priority: 2,
     maxOutputTokens: 65536
   },
+
+  // ── TIER C: FLASH-LITE (Tốc độ cao, tối ưu chi phí, dịch hàng loạt) ──
   {
-    id: 'gemini-3-flash-preview',
-    name: 'Gemini 3.0 Flash (Nhanh/Thông minh)',
+    id: 'gemini-2.5-flash-lite',
+    name: 'Gemini 2.5 Flash-Lite [Gemini Free - 1500 RPD]',
+    provider: 'gemini',
     rpmLimit: 15,
-    rpdLimit: 100, // Estimate
+    rpdLimit: 1500,
     priority: 3,
     maxOutputTokens: 65536
   },
   {
-    id: 'gemini-2.5-flash',
-    name: 'Gemini 2.5 Flash (Dự phòng/Sửa Raw)',
+    id: 'gemini-3.1-flash-lite',
+    name: 'Gemini 3.1 Flash-Lite [Gemini Free - 1000 RPD]',
+    provider: 'gemini',
     rpmLimit: 15,
-    rpdLimit: 100,
+    rpdLimit: 1000,
     priority: 4,
-    maxOutputTokens: 65536
-  },
-  {
-    id: 'gemini-2.5-flash-lite',
-    name: 'Gemini 2.5 Flash-Lite',
-    rpmLimit: 30,
-    rpdLimit: 200,
-    priority: 5,
-    maxOutputTokens: 65536
-  },
-  {
-    id: 'gemini-2.0-flash',
-    name: 'Gemini 2.0 Flash (Sửa Raw Cuối)',
-    rpmLimit: 30,
-    rpdLimit: 200,
-    priority: 6,
     maxOutputTokens: 65536
   }
 ];

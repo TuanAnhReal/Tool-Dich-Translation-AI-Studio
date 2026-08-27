@@ -1,282 +1,40 @@
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { FileUp, FileText, Play, Download, Trash2, AlertCircle, CheckCircle, Loader2, FileArchive, Settings, Wrench, Copy, BookOpen, Sparkles, ChevronDown, ChevronUp, RefreshCw, Languages, Zap, Feather, Library, Upload, RotateCcw, Save, Plus, X, BarChart2, AlertTriangle, Clock, Server, Activity, Hourglass, Lock, Edit3, Book, Square, CheckSquare, MoreHorizontal, Image as ImageIcon, Eye, ArrowRight, StickyNote, XCircle, Info, Check, ShieldAlert, Bug, Bookmark, BookmarkPlus, BookA, UploadCloud, Timer, Brain, Edit2, Maximize2, Layers, HardDriveDownload, HardDriveUpload, ChevronRight, PanelRightClose, PanelRightOpen, Hash, AlignLeft, Wand2, Users, UserPlus, HeartHandshake, Tags, Palette, Globe, Sword, Cpu, Scissors, FileDown, PenTool, Hammer, Columns, FileInput, Search, Link2, Clipboard, FilePlus2, FileOutput, ScrollText, Eraser } from 'lucide-react';
-import { FileItem, FileStatus, ProcessingStats, StoryInfo, ContextPreset, ModelQuota } from './types';
+import { FileUp, FileText, Play, Download, Trash2, AlertCircle, CheckCircle, Loader2, FileArchive, Settings, Wrench, Copy, BookOpen, Sparkles, ChevronDown, ChevronUp, ChevronLeft, RefreshCw, Languages, Zap, Feather, Library, Upload, RotateCcw, Save, Plus, X, BarChart2, AlertTriangle, Clock, Server, Activity, Hourglass, Lock, Edit3, Book, Square, CheckSquare, MoreHorizontal, Image as ImageIcon, Eye, ArrowRight, StickyNote, XCircle, Info, Check, ShieldAlert, Bug, Bookmark, BookmarkPlus, BookA, UploadCloud, Timer, Brain, Edit2, Maximize2, Layers, HardDriveDownload, HardDriveUpload, ChevronRight, PanelRightClose, PanelRightOpen, Hash, AlignLeft, Wand2, Users, UserPlus, HeartHandshake, Tags, Palette, Globe, Sword, Cpu, Scissors, FileDown, PenTool, Hammer, Columns, FileInput, Search, Link2, Clipboard, FilePlus2, FileOutput, ScrollText, Eraser, Moon, Sun, Gauge, FolderPlus, FolderOpen, Database, BookmarkCheck } from 'lucide-react';
+import { FileItem, FileStatus, ProcessingStats, StoryInfo, ContextPreset, ModelQuota, ProjectItem, DynamicGlossaryEntry } from './types';
 import { DEFAULT_PROMPT, DEFAULT_DICTIONARY, AVAILABLE_LANGUAGES, AVAILABLE_GENRES, AVAILABLE_PERSONALITIES, AVAILABLE_SETTINGS, AVAILABLE_FLOWS, MODEL_CONFIGS, PROMPT_PRESETS } from './constants';
-import { translateText, repairTranslations, optimizePrompt, analyzeStoryContext, translateBatch, testModelConnection } from './geminiService';
+import { translateText, repairTranslations, optimizePrompt, analyzeStoryContext, translateBatch, testModelConnection, summarizeBatchContext, polishText, refineTranslationPass, extractGlossaryTerms } from './geminiService';
 import { unzipFiles, parseEpub, createMergedFile, downloadTextFile, readFileAsText, generateEpub, downloadEpubFile, downloadJsonFile, parseDocx, splitContentByRegex, splitContentByLength, createMergedRawFile, downloadRawAsZip } from './utils/fileHelpers';
-import { findLinesWithForeignChars, mergeFixedLines, countForeignChars, replacePromptVariables, FOREIGN_CHARS_REGEX } from './utils/textHelpers';
-import { saveToStorage, loadFromStorage, clearDatabase } from './utils/storage';
+import { findLinesWithForeignChars, mergeFixedLines, countForeignChars, replacePromptVariables, FOREIGN_CHARS_REGEX, postProcessVietnamese } from './utils/textHelpers';
+import { saveToStorage, loadFromStorage, clearDatabase, generateContentHash, getCachedTranslation, setCachedTranslation, clearTranslationCache, getProjectsList, saveProjectItem, deleteProjectItem } from './utils/storage';
 import { quotaManager } from './utils/quotaManager';
 
+// Extracted Components
+import { ToastContainer, Toast } from './components/common/ToastContainer';
+import { TagInput } from './components/common/TagInput';
+import { PasteModal } from './components/modals/PasteModal';
+import { FindReplaceModal } from './components/modals/FindReplaceModal';
+import { ConfirmationModal } from './components/modals/ConfirmationModal';
+import { ImportModal } from './components/modals/ImportModal';
+import { SplitterModal } from './components/modals/SplitterModal';
+import { ConfigTab } from './components/layout/ConfigTab';
+import { ChaptersTab } from './components/layout/ChaptersTab';
+import { EpubModal } from './components/modals/EpubModal';
+import { ContextBuilderModal } from './components/modals/ContextBuilderModal';
+import { SmartStartModal } from './components/modals/SmartStartModal';
+import { SideBySideEditor } from './components/modals/SideBySideEditor';
+import { ErrorDetailModal } from './components/modals/ErrorDetailModal';
+import { ProjectsManagerModal } from './components/modals/ProjectsManagerModal';
+import { DynamicGlossaryModal } from './components/modals/DynamicGlossaryModal';
+
 const STORAGE_KEY = 'current_session_v1';
-const MAX_CONCURRENCY = 2; 
+const MAX_CONCURRENCY = 4; // Max ceiling — adaptive logic sẽ giảm xuống nếu cần
 const BATCH_FILE_LIMIT = 5; 
 // Dynamic limits based on language density
 const BATCH_LIMIT_CJK = 35000; // Raw (Trung/Nhật/Hàn) - High density (1 char ~ 3-4 tokens)
 const BATCH_LIMIT_LATIN = 75000; // Convert/English - Low density (1:1 ratio)
 const MIN_TRANSLATION_RATIO = 0.5;
 
-// --- TOAST COMPONENT ---
-interface Toast {
-  id: string;
-  message: string;
-  type: 'success' | 'error' | 'info';
-}
 
-interface LogEntry {
-    id: string;
-    timestamp: Date;
-    message: string;
-    type: 'success' | 'error' | 'info';
-}
-
-const ToastContainer: React.FC<{ toasts: Toast[], removeToast: (id: string) => void }> = ({ toasts, removeToast }) => {
-  return (
-    <div className="fixed top-6 right-6 z-[100] flex flex-col gap-3 pointer-events-none">
-      {toasts.map(toast => (
-        <div key={toast.id} 
-             className={`pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-2xl shadow-xl border animate-in slide-in-from-right-full duration-300 max-w-sm backdrop-blur-md ${
-               toast.type === 'success' ? 'bg-white/90 border-emerald-100 text-emerald-700' :
-               toast.type === 'error' ? 'bg-white/90 border-rose-100 text-rose-700' :
-               'bg-white/90 border-sky-100 text-sky-700'
-             }`}>
-          {toast.type === 'success' && <div className="p-1 bg-emerald-100 rounded-full"><CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" /></div>}
-          {toast.type === 'error' && <div className="p-1 bg-rose-100 rounded-full"><AlertCircle className="w-4 h-4 text-rose-600 shrink-0" /></div>}
-          {toast.type === 'info' && <div className="p-1 bg-sky-100 rounded-full"><Info className="w-4 h-4 text-sky-600 shrink-0" /></div>}
-          <p className="text-sm font-medium leading-relaxed">{toast.message}</p>
-          <button onClick={() => removeToast(toast.id)} className="ml-auto p-1 hover:bg-slate-100 rounded-full text-slate-400 hover:text-slate-600 transition-colors">
-            <X className="w-3 h-3" />
-          </button>
-        </div>
-      ))}
-    </div>
-  );
-};
-
-// ... (Rest of modal components and hooks remain the same) ...
-// (Skipping PasteModal, FindReplaceModal, ConfirmationModal, ImportModal, SplitterModal, TagInput for brevity as they are unchanged)
-// ...
-
-// --- PASTE MODAL ---
-interface PasteModalProps {
-    isOpen: boolean;
-    onClose: () => void;
-    onConfirm: (title: string, content: string) => void;
-}
-
-const PasteModal: React.FC<PasteModalProps> = ({ isOpen, onClose, onConfirm }) => {
-    const [title, setTitle] = useState('');
-    const [content, setContent] = useState('');
-
-    if (!isOpen) return null;
-
-    return (
-        <div className="fixed inset-0 z-[160] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden animate-in zoom-in-95 duration-200 flex flex-col max-h-[80vh]">
-                <div className="p-6 flex flex-col h-full">
-                    <div className="flex items-center gap-4 mb-4 flex-shrink-0">
-                        <div className="w-12 h-12 rounded-2xl bg-orange-100 text-orange-600 flex items-center justify-center shrink-0">
-                            <Clipboard className="w-6 h-6" />
-                        </div>
-                        <div>
-                            <h3 className="text-lg font-bold text-slate-800">Dán Nội Dung Truyện</h3>
-                            <p className="text-xs text-slate-500">Nhập văn bản trực tiếp (Raw hoặc Convert).</p>
-                        </div>
-                    </div>
-                    
-                    <div className="space-y-3 mb-6 flex-1 flex flex-col min-h-0">
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase">Tiêu đề (Tùy chọn)</label>
-                            <input type="text" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-300" value={title} onChange={e => setTitle(e.target.value)} placeholder="VD: Chương 1..." autoFocus />
-                        </div>
-                        <div className="flex-1 flex flex-col min-h-0">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase mb-1">Nội dung</label>
-                            <textarea className="w-full h-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono outline-none focus:ring-2 focus:ring-orange-300 resize-none" value={content} onChange={e => setContent(e.target.value)} placeholder="Dán nội dung truyện vào đây..." />
-                        </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3 flex-shrink-0">
-                        <button onClick={onClose} className="py-3 text-sm font-bold text-slate-500 hover:bg-slate-50 rounded-xl transition-colors">Hủy</button>
-                        <button onClick={() => { if(content.trim()) { onConfirm(title, content); onClose(); setTitle(''); setContent(''); } }} disabled={!content.trim()} className="py-3 bg-orange-500 hover:bg-orange-600 text-white rounded-xl text-sm font-bold shadow-lg shadow-orange-200/50 disabled:opacity-50 disabled:cursor-not-allowed">
-                            Thêm vào danh sách
-                        </button>
-                    </div>
-                </div>
-            </div>
-        </div>
-    );
-};
-
-// ... (FindReplaceModal, ConfirmationModal, ImportModal, SplitterModal, TagInput) ...
-// We can assume these exist as per previous context or I will include them if I can't skip.
-// For safety, I will include TagInput as it is used in the main component.
-
-// --- FIND REPLACE MODAL ---
-interface FindReplaceModalProps {
-    isOpen: boolean;
-    onClose: () => void;
-    onReplace: (find: string, replace: string, scope: 'all' | 'selected') => void;
-    selectedCount: number;
-}
-
-const FindReplaceModal: React.FC<FindReplaceModalProps> = ({ isOpen, onClose, onReplace, selectedCount }) => {
-    const [findStr, setFindStr] = useState('');
-    const [replaceStr, setReplaceStr] = useState('');
-    const [scope, setScope] = useState<'all' | 'selected'>('selected');
-
-    if (!isOpen) return null;
-
-    return (
-        <div className="fixed inset-0 z-[160] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-sm overflow-hidden animate-in zoom-in-95 duration-200">
-                <div className="p-6">
-                    <div className="flex items-center gap-4 mb-4">
-                        <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center shrink-0">
-                            <Search className="w-6 h-6" />
-                        </div>
-                        <div>
-                            <h3 className="text-lg font-bold text-slate-800">Tìm & Thay Thế</h3>
-                            <p className="text-xs text-slate-500">Thay thế từ khóa hàng loạt.</p>
-                        </div>
-                    </div>
-                    
-                    <div className="space-y-3 mb-6">
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase">Tìm từ</label>
-                            <input type="text" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-sky-300" value={findStr} onChange={e => setFindStr(e.target.value)} placeholder="Nhập từ cần tìm..." autoFocus />
-                        </div>
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase">Thay bằng</label>
-                            <input type="text" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-sky-300" value={replaceStr} onChange={e => setReplaceStr(e.target.value)} placeholder="Nhập từ thay thế..." />
-                        </div>
-                        <div className="flex gap-2">
-                            <button onClick={() => setScope('selected')} className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${scope === 'selected' ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-white border-slate-100 text-slate-400'}`}>
-                                Đã chọn ({selectedCount})
-                            </button>
-                            <button onClick={() => setScope('all')} className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${scope === 'all' ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-white border-slate-100 text-slate-400'}`}>
-                                Tất cả File
-                            </button>
-                        </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                        <button onClick={onClose} className="py-3 text-sm font-bold text-slate-500 hover:bg-slate-50 rounded-xl transition-colors">Hủy</button>
-                        <button onClick={() => { onReplace(findStr, replaceStr, scope); onClose(); }} disabled={!findStr} className="py-3 bg-sky-500 hover:bg-sky-600 text-white rounded-xl text-sm font-bold shadow-lg shadow-sky-200/50 disabled:opacity-50 disabled:cursor-not-allowed">
-                            Thực hiện
-                        </button>
-                    </div>
-                </div>
-            </div>
-        </div>
-    );
-};
-
-// ... (ConfirmationModal, ImportModal, SplitterModal definitions...)
-interface ConfirmationModalProps { isOpen: boolean; title: string; message: string; onConfirm: () => void; onCancel: () => void; confirmText?: string; cancelText?: string; isDanger?: boolean; }
-const ConfirmationModal: React.FC<ConfirmationModalProps> = ({ isOpen, title, message, onConfirm, onCancel, confirmText = "Đồng ý", cancelText = "Hủy", isDanger = false }) => { if (!isOpen) return null; return ( <div className="fixed inset-0 z-[150] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-200"> <div className="bg-white rounded-3xl shadow-2xl w-full max-w-sm overflow-hidden animate-in zoom-in-95 duration-200"> <div className="p-6 text-center"> <div className={`w-14 h-14 rounded-full flex items-center justify-center mx-auto mb-4 ${isDanger ? 'bg-rose-100 text-rose-500' : 'bg-sky-100 text-sky-500'}`}> {isDanger ? <AlertTriangle className="w-7 h-7" /> : <Info className="w-7 h-7" />} </div> <h3 className="text-lg font-bold text-slate-800 mb-2">{title}</h3> <p className="text-sm text-slate-500 leading-relaxed">{message}</p> </div> <div className="flex border-t border-slate-100"> <button onClick={onCancel} className="flex-1 py-4 text-sm font-bold text-slate-500 hover:bg-slate-50 transition-colors active:bg-slate-100"> {cancelText} </button> <div className="w-px bg-slate-100"></div> <button onClick={onConfirm} className={`flex-1 py-4 text-sm font-bold hover:bg-slate-50 transition-colors active:bg-slate-100 ${isDanger ? 'text-rose-600' : 'text-sky-600'}`}> {confirmText} </button> </div> </div> </div> ); };
-
-interface ImportModalProps { isOpen: boolean; count: number; onAppend: () => void; onOverwrite: () => void; onCancel: () => void; }
-const ImportModal: React.FC<ImportModalProps> = ({ isOpen, count, onAppend, onOverwrite, onCancel }) => { if (!isOpen) return null; return ( <div className="fixed inset-0 z-[150] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-200"> <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden animate-in zoom-in-95 duration-200"> <div className="p-6"> <div className="flex items-center gap-4 mb-4"> <div className="w-12 h-12 rounded-2xl bg-indigo-100 text-indigo-600 flex items-center justify-center shrink-0"> <FileArchive className="w-6 h-6" /> </div> <div> <h3 className="text-lg font-bold text-slate-800">Phát hiện {count} file mới</h3> <p className="text-xs text-slate-500">Bạn đang có dữ liệu cũ trong danh sách.</p> </div> </div> <p className="text-sm text-slate-600 mb-6 bg-slate-50 p-3 rounded-xl border border-slate-100"> Bạn muốn làm gì với các file mới này? </p> <div className="grid grid-cols-2 gap-3"> <button onClick={onOverwrite} className="py-3 px-4 bg-white border border-rose-200 text-rose-600 hover:bg-rose-50 rounded-xl text-sm font-bold transition-colors"> Tạo Truyện Mới (Xóa Cũ) </button> <button onClick={onAppend} className="py-3 px-4 bg-indigo-500 hover:bg-indigo-600 text-white rounded-xl text-sm font-bold transition-colors shadow-lg shadow-indigo-200/50"> Thêm Nối Tiếp (Giữ Cũ) </button> </div> <button onClick={onCancel} className="w-full mt-3 py-2 text-xs font-bold text-slate-400 hover:text-slate-600"> Hủy bỏ </button> </div> </div> </div> ); };
-
-interface SplitterModalProps { isOpen: boolean; fileContent: string; fileName: string; onConfirmSplit: (files: FileItem[]) => void; onCancel: () => void; }
-const SplitterModal: React.FC<SplitterModalProps> = ({ isOpen, fileContent, fileName, onConfirmSplit, onCancel }) => { const [mode, setMode] = useState<'regex' | 'length'>('regex'); const [charLimit, setCharLimit] = useState<number>(6000); const [customRegex, setCustomRegex] = useState<string>(''); const [previewCount, setPreviewCount] = useState<number>(0); const [isCalculating, setIsCalculating] = useState(false); useEffect(() => { if (!isOpen) return; setIsCalculating(true); const timer = setTimeout(() => { let count = 0; if (mode === 'regex') { const files = splitContentByRegex(fileContent, customRegex); count = files.length; } else { const files = splitContentByLength(fileContent, charLimit); count = files.length; } setPreviewCount(count); setIsCalculating(false); }, 500); return () => clearTimeout(timer); }, [isOpen, mode, charLimit, customRegex, fileContent]); const handleConfirm = () => { if (mode === 'regex') { onConfirmSplit(splitContentByRegex(fileContent, customRegex)); } else { onConfirmSplit(splitContentByLength(fileContent, charLimit)); } }; if (!isOpen) return null; return ( <div className="fixed inset-0 z-[150] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-200"> <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden animate-in zoom-in-95 duration-200"> <div className="p-6"> <div className="flex items-center gap-4 mb-4"> <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center shrink-0"> <Scissors className="w-6 h-6" /> </div> <div> <h3 className="text-lg font-bold text-slate-800">Tách Chương Tự Động</h3> <p className="text-xs text-slate-500 font-mono truncate max-w-[200px]">{fileName}</p> </div> </div> <div className="space-y-4 mb-6"> <div className="flex bg-slate-100 p-1 rounded-xl"> <button onClick={() => setMode('regex')} className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all ${mode === 'regex' ? 'bg-white text-sky-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>Theo Tiêu Đề (Regex)</button> <button onClick={() => setMode('length')} className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all ${mode === 'length' ? 'bg-white text-sky-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>Theo Độ Dài (Smart)</button> </div> <div className="bg-slate-50 p-4 rounded-xl border border-slate-100 space-y-3"> {mode === 'regex' ? ( <> <p className="text-xs text-slate-500">Tự động nhận diện: Chapter, Chương, 第X章, v.v.</p> <div> <label className="text-[10px] font-bold text-slate-400 uppercase">Regex Tùy chỉnh (Tùy chọn)</label> <input type="text" className="w-full mt-1 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono" placeholder="Ví dụ: ^Chương \d+" value={customRegex} onChange={e => setCustomRegex(e.target.value)} /> </div> </> ) : ( <> <p className="text-xs text-slate-500">Cắt ~{charLimit} ký tự nhưng giữ nguyên đoạn văn.</p> <div className="text-[10px] bg-amber-50 text-amber-600 p-2 rounded border border-amber-100"> <strong>Lưu ý:</strong> Sẽ tự động quét và <u>xóa sạch các tiêu đề chương cũ</u> (Chapter X, 第X章...) để tránh bị lẫn lộn, sau đó đánh số lại từ đầu: Chương 1, Chương 2... </div> <div> <label className="text-[10px] font-bold text-slate-400 uppercase">Ký tự mỗi chương</label> <input type="number" className="w-full mt-1 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs" value={charLimit} onChange={e => setCharLimit(parseInt(e.target.value) || 6000)} step={500} min={1000} /> </div> </> )} </div> <div className="flex justify-between items-center px-4 py-3 bg-indigo-50 rounded-xl border border-indigo-100"> <span className="text-xs font-bold text-indigo-700">Dự kiến tách được:</span> <span className="text-lg font-bold text-indigo-600">{isCalculating ? <Loader2 className="w-4 h-4 animate-spin" /> : `${previewCount} chương`}</span> </div> </div> <div className="grid grid-cols-2 gap-3"> <button onClick={onCancel} className="py-3 text-sm font-bold text-slate-500 hover:bg-slate-50 rounded-xl transition-colors">Hủy</button> <button onClick={handleConfirm} disabled={previewCount === 0} className="py-3 bg-sky-500 hover:bg-sky-600 text-white rounded-xl text-sm font-bold shadow-lg shadow-sky-200/50 disabled:opacity-50 disabled:cursor-not-allowed"> Xác Nhận Tách </button> </div> </div> </div> </div> ); };
-
-// --- TAG INPUT ---
-interface TagInputProps {
-    label: string;
-    icon: React.ReactNode;
-    options: string[];
-    selected: string[];
-    onChange: (selected: string[]) => void;
-    placeholder?: string;
-}
-
-const TagInput: React.FC<TagInputProps> = ({ label, icon, options, selected, onChange, placeholder }) => {
-    const [inputValue, setInputValue] = useState('');
-    const [showOptions, setShowOptions] = useState(false);
-    const containerRef = useRef<HTMLDivElement>(null);
-
-    const handleAdd = (val: string) => {
-        const trimmed = val.trim();
-        if (trimmed && !selected.includes(trimmed)) {
-            onChange([...selected, trimmed]);
-        }
-        setInputValue('');
-        setShowOptions(false);
-    };
-
-    const handleRemove = (val: string) => {
-        onChange(selected.filter(i => i !== val));
-    };
-
-    const handleKeyDown = (e: React.KeyboardEvent) => {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            handleAdd(inputValue);
-        }
-    };
-
-    useEffect(() => {
-        const handleClickOutside = (event: MouseEvent) => {
-            if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-                setShowOptions(false);
-            }
-        };
-        document.addEventListener('mousedown', handleClickOutside);
-        return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, []);
-
-    const filteredOptions = options.filter(opt => 
-        !selected.includes(opt) && opt.toLowerCase().includes(inputValue.toLowerCase())
-    );
-
-    return (
-        <div className="space-y-1.5 relative" ref={containerRef}>
-            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                {icon} {label}
-            </label>
-            <div className="min-h-[38px] px-2 py-1.5 bg-white border border-slate-200 rounded-xl focus-within:ring-2 focus-within:ring-sky-200 focus-within:border-sky-300 transition-all flex flex-wrap gap-1.5">
-                {selected.map(tag => (
-                    <span key={tag} className="inline-flex items-center gap-1 px-2 py-0.5 bg-slate-100 text-slate-700 rounded-md text-[10px] font-bold border border-slate-200">
-                        {tag}
-                        <button onClick={() => handleRemove(tag)} className="hover:text-rose-500"><X className="w-3 h-3" /></button>
-                    </span>
-                ))}
-                <input 
-                    type="text"
-                    className="flex-1 min-w-[60px] bg-transparent outline-none text-xs py-0.5"
-                    placeholder={selected.length === 0 ? placeholder : ""}
-                    value={inputValue}
-                    onChange={e => { setInputValue(e.target.value); setShowOptions(true); }}
-                    onFocus={() => setShowOptions(true)}
-                    onKeyDown={handleKeyDown}
-                />
-            </div>
-            
-            {showOptions && (inputValue || filteredOptions.length > 0) && (
-                <div className="absolute z-50 w-full mt-1 bg-white border border-slate-200 rounded-xl shadow-xl max-h-48 overflow-y-auto custom-scrollbar p-1">
-                    {filteredOptions.length > 0 ? (
-                        filteredOptions.map(opt => (
-                            <button 
-                                key={opt} 
-                                onClick={() => handleAdd(opt)}
-                                className="w-full text-left px-3 py-1.5 text-xs text-slate-600 hover:bg-sky-50 hover:text-sky-700 rounded-lg transition-colors"
-                            >
-                                {opt}
-                            </button>
-                        ))
-                    ) : (
-                        inputValue && (
-                            <button onClick={() => handleAdd(inputValue)} className="w-full text-left px-3 py-1.5 text-xs text-sky-600 hover:bg-sky-50 rounded-lg font-bold">
-                                Thêm mới "{inputValue}"
-                            </button>
-                        )
-                    )}
-                </div>
-            )}
-        </div>
-    );
-};
 
 // --- DATA STRUCTURES ---
 interface CharacterProfile {
@@ -354,18 +112,7 @@ const App: React.FC = () => {
   const isSyncingRight = useRef(false);
   const lastContextRef = useRef<string>("");
 
-  // Computed state
-  const isDefaultPromptUI = useMemo(() => !promptTemplate || promptTemplate.trim() === "" || promptTemplate.trim() === DEFAULT_PROMPT, [promptTemplate]);
-  
-  // Set default optimization state when opening modal
-  useEffect(() => {
-      if (showSmartStartModal) {
-          // If custom prompt exists (not default), default to NOT optimizing (Use Current)
-          // If default prompt, default to Optimize
-          setAutoOptimizePrompt(isDefaultPromptUI);
-      }
-  }, [showSmartStartModal, isDefaultPromptUI]);
-
+  // Story & Config State
   const [storyInfo, setStoryInfo] = useState<StoryInfo>({
     title: '',
     author: '',
@@ -378,7 +125,6 @@ const App: React.FC = () => {
   });
   
   const [quickInput, setQuickInput] = useState('');
-  
   const [coverImage, setCoverImage] = useState<File | null>(null);
   const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
   
@@ -398,8 +144,42 @@ const App: React.FC = () => {
   const [isAnalyzingContext, setIsAnalyzingContext] = useState<boolean>(false);
   const [isGeneratingEpub, setIsGeneratingEpub] = useState<boolean>(false);
   const [processingQueue, setProcessingQueue] = useState<string[]>([]);
-  const [showSettings, setShowSettings] = useState<boolean>(true);
-  
+  const [activeTab, setActiveTab] = useState<'config' | 'chapters'>('chapters');
+
+  // === SPRINT 1: Dark Mode ===
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    try { return localStorage.getItem('darkMode') === 'true'; } catch { return false; }
+  });
+
+  // === SPRINT 1: ETA & Speed Tracking ===
+  const [translatedCharsTotal, setTranslatedCharsTotal] = useState<number>(0);
+
+  // === SPRINT 3: State Variables ===
+  // 1. Multi-Project Management (C3)
+  const [currentProjectId, setCurrentProjectId] = useState<string>(() => {
+    try { return localStorage.getItem('current_project_id') || 'default_project'; } catch { return 'default_project'; }
+  });
+  const [projectsList, setProjectsList] = useState<ProjectItem[]>([]);
+  const [showProjectsModal, setShowProjectsModal] = useState<boolean>(false);
+  const [newProjectTitle, setNewProjectTitle] = useState<string>('');
+  const [newProjectAuthor, setNewProjectAuthor] = useState<string>('');
+
+  // 2. Translation Cache (B6)
+  const [isCacheEnabled, setIsCacheEnabled] = useState<boolean>(() => {
+    try { return localStorage.getItem('cache_enabled') !== 'false'; } catch { return true; }
+  });
+  const [cacheHitCount, setCacheHitCount] = useState<number>(0);
+
+  // 3. 2-Pass Translation Mode (A5)
+  const [isTwoPassMode, setIsTwoPassMode] = useState<boolean>(() => {
+    try { return localStorage.getItem('two_pass_mode') === 'true'; } catch { return false; }
+  });
+
+  // 4. Dynamic Glossary Learning (A2)
+  const [discoveredTerms, setDiscoveredTerms] = useState<DynamicGlossaryEntry[]>([]);
+  const [showGlossaryModal, setShowGlossaryModal] = useState<boolean>(false);
+  const [isExtractingGlossary, setIsExtractingGlossary] = useState<boolean>(false);
+
   // Timer State
   const [startTime, setStartTime] = useState<number | null>(null);
   const [endTime, setEndTime] = useState<number | null>(null);
@@ -421,8 +201,80 @@ const App: React.FC = () => {
   const [isDragging, setIsDragging] = useState(false);
   
   // Refs
+  const translatedCharsRef = useRef<number>(0);
+  const speedSamplesRef = useRef<{ time: number; chars: number }[]>([]);
   const stateRef = useRef({ files, promptTemplate, storyInfo, additionalDictionary, autoSaveInterval, enabledModels, modelConfigs });
   const promptRef = useRef<HTMLDivElement>(null); // Ref to scroll to Prompt section
+
+  // Computed state
+  const isDefaultPromptUI = useMemo(() => !promptTemplate || promptTemplate.trim() === "" || promptTemplate.trim() === DEFAULT_PROMPT, [promptTemplate]);
+  
+  // Set default optimization state when opening modal
+  useEffect(() => {
+      if (showSmartStartModal) {
+          setAutoOptimizePrompt(isDefaultPromptUI);
+      }
+  }, [showSmartStartModal, isDefaultPromptUI]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDarkMode);
+    try { localStorage.setItem('darkMode', String(isDarkMode)); } catch {}
+  }, [isDarkMode]);
+
+  /** Tính tốc độ dịch hiện tại (chars/phút) dựa trên 3 phút gần nhất */
+  const translationSpeed = useMemo(() => {
+    const now = Date.now();
+    const recent = speedSamplesRef.current.filter(s => now - s.time < 180000);
+    if (recent.length < 2) return 0;
+    const oldest = recent[0];
+    const totalChars = recent.reduce((sum, s) => sum + s.chars, 0) - oldest.chars;
+    const minutes = (now - oldest.time) / 60000;
+    return minutes > 0 ? Math.round(totalChars / minutes) : 0;
+  }, [tick]); // eslint-disable-line
+
+  const eta = useMemo(() => {
+    if (!isProcessing || translationSpeed === 0) return null;
+    const remainingChars = files
+      .filter(f => f.status === FileStatus.IDLE || f.status === FileStatus.PROCESSING)
+      .reduce((sum, f) => sum + f.originalCharCount, 0);
+    if (remainingChars === 0) return null;
+    const minutes = remainingChars / translationSpeed;
+    if (minutes < 1) return '<1 phút';
+    if (minutes < 60) return `~${Math.ceil(minutes)} phút`;
+    const h = Math.floor(minutes / 60);
+    const m = Math.ceil(minutes % 60);
+    return `~${h}h${m > 0 ? m + 'm' : ''}`;
+  }, [isProcessing, translationSpeed, files, tick]); // eslint-disable-line
+
+  // === SPRINT 1: Adaptive Concurrency (B1) ===
+  /**
+   * Tính số batch có thể chạy song song dựa trên RPM còn lại của model tốt nhất.
+   * - RPM còn nhiều → tăng concurrency (tối đa MAX_CONCURRENCY)
+   * - RPM gần hết → giảm concurrency để tránh 429
+   */
+  const getAdaptiveConcurrency = useCallback((): number => {
+    const availableModels = stateRef.current.enabledModels.filter(
+      id => !quotaManager.getModelUsage(id)?.isDepleted
+    );
+    if (availableModels.length === 0) return 0;
+
+    // Tìm model tốt nhất còn sống
+    const bestModel = availableModels[0];
+    const usage = quotaManager.getModelUsage(bestModel);
+    const config = modelConfigs.find(m => m.id === bestModel);
+    if (!usage || !config) return 1;
+
+    // Tính RPM còn lại trong cửa sổ 1 phút
+    const now = Date.now();
+    const recentCount = (usage.recentRequests || []).filter(t => now - t < 60000).length;
+    const remaining = Math.max(0, config.rpmLimit - recentCount);
+
+    // Map remaining RPM → concurrency
+    if (remaining >= config.rpmLimit * 0.7) return Math.min(MAX_CONCURRENCY, 4); // Rất rảnh
+    if (remaining >= config.rpmLimit * 0.4) return Math.min(MAX_CONCURRENCY, 3); // Tương đối rảnh
+    if (remaining >= 2) return 2;                                                  // Trung bình
+    return 1;                                                                       // Gần đầy
+  }, [modelConfigs]);
 
   // --- HELPERS ---
   const addToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
@@ -490,6 +342,9 @@ const App: React.FC = () => {
 
           if (data.lastSaved) setLastSaved(new Date(data.lastSaved));
         }
+        // Load Multi-projects
+        const projects = await getProjectsList();
+        setProjectsList(projects);
       } catch (err) {
         console.error("Failed to restore session:", err);
       }
@@ -1136,25 +991,125 @@ const App: React.FC = () => {
       setFiles(prev => prev.map(f => batchIds.has(f.id) ? { ...f, status: FileStatus.PROCESSING, errorMessage: undefined } : f));
 
       const promptToUse = promptTemplate && promptTemplate.trim().length > 0 ? promptTemplate : DEFAULT_PROMPT;
-      const currentBatchContext = lastContextRef.current; // Get the context from the previous batch completion
+      const currentBatchContext = lastContextRef.current;
 
       try {
-          const inputData = batchFiles.map(f => ({ id: f.id, content: f.content }));
+          // === SPRINT 3: B6 — Translation Cache Check ===
+          let filesToTranslate = [...batchFiles];
+          const cachedHits = new Map<string, { text: string; model: string }>();
+
+          if (isCacheEnabled) {
+              for (const file of batchFiles) {
+                  try {
+                      const hash = await generateContentHash(file.content, promptToUse, effectiveDictionary);
+                      const cached = await getCachedTranslation(hash);
+                      if (cached && cached.text) {
+                          cachedHits.set(file.id, cached);
+                      }
+                  } catch {}
+              }
+          }
+
+          if (cachedHits.size > 0) {
+              setCacheHitCount(prev => prev + cachedHits.size);
+              filesToTranslate = batchFiles.filter(f => !cachedHits.has(f.id));
+
+              // Cập nhật các file trúng cache ngay lập tức (0 token, 0ms latency)
+              setFiles(prev => prev.map(f => {
+                  if (cachedHits.has(f.id)) {
+                      const cached = cachedHits.get(f.id)!;
+                      const cleaned = postProcessVietnamese(cached.text);
+                      const rawCount = countForeignChars(cleaned);
+                      return {
+                          ...f,
+                          status: FileStatus.COMPLETED,
+                          translatedContent: cleaned,
+                          remainingRawCharCount: rawCount,
+                          usedModel: `${cached.model} (Cache)`
+                      };
+                  }
+                  return f;
+              }));
+          }
+
+          // Nếu toàn bộ file trong batch đã có trong cache thì hoàn thành luôn
+          if (filesToTranslate.length === 0) {
+              setActiveBatches(prev => Math.max(0, prev - 1));
+              return;
+          }
+
+          const inputData = filesToTranslate.map(f => ({ id: f.id, content: f.content }));
           const { results, model } = await translateBatch(
               inputData,
               promptToUse,
               effectiveDictionary,
               storyInfo.contextNotes || "",
               stateRef.current.enabledModels,
-              currentBatchContext // Pass previous context
+              currentBatchContext
           );
 
-          // Update Context for next batch: Take the last ~500 chars of the last translated file
-          if (batchFiles.length > 0) {
-              const lastFileId = batchFiles[batchFiles.length - 1].id;
-              const lastContent = results.get(lastFileId);
-              if (lastContent && lastContent.length > 100) {
-                  lastContextRef.current = lastContent.substring(Math.max(0, lastContent.length - 800));
+          // === SPRINT 3: A5 — Chế Độ 2-Pass Translation (Pass 2 Biên Tập Bằng Pro Model) ===
+          if (isTwoPassMode) {
+              for (const file of filesToTranslate) {
+                  const draft = results.get(file.id);
+                  if (draft && draft.length > 50) {
+                      try {
+                          const refined = await refineTranslationPass(
+                              file.content,
+                              draft,
+                              promptToUse,
+                              effectiveDictionary,
+                              storyInfo.contextNotes || "",
+                              stateRef.current.enabledModels
+                          );
+                          if (refined.text) {
+                              results.set(file.id, refined.text);
+                          }
+                      } catch (e: any) {
+                          console.warn(`[2-Pass] Refine failed for ${file.id}:`, e.message);
+                      }
+                  }
+              }
+          }
+
+          // === SPRINT 2: A1 — Rolling Memory (Bộ nhớ tóm tắt liên chương) ===
+          if (filesToTranslate.length > 0) {
+              const translatedTexts = filesToTranslate
+                .map(f => results.get(f.id))
+                .filter((t): t is string => !!t && t.length > 50);
+
+              if (translatedTexts.length > 0) {
+                  // Gọi async tóm tắt ngắn gọn mạch truyện từ AI
+                  summarizeBatchContext(translatedTexts, storyInfo.title, stateRef.current.enabledModels)
+                    .then(summary => {
+                        if (summary) {
+                            lastContextRef.current = `[TÓM TẮT DIỄN BIẾN CHƯƠNG TRƯỚC]:\n${summary}`;
+                        } else {
+                            const lastContent = translatedTexts[translatedTexts.length - 1];
+                            lastContextRef.current = lastContent.substring(Math.max(0, lastContent.length - 800));
+                        }
+                    })
+                    .catch(() => {
+                        const lastContent = translatedTexts[translatedTexts.length - 1];
+                        lastContextRef.current = lastContent.substring(Math.max(0, lastContent.length - 800));
+                    });
+
+                  // === SPRINT 3: A2 — Dynamic Glossary Learning (Trích xuất thuật ngữ mới) ===
+                  const sampleFile = filesToTranslate[0];
+                  const sampleTrans = results.get(sampleFile.id);
+                  if (sampleFile && sampleTrans) {
+                      extractGlossaryTerms(sampleFile.content, sampleTrans, effectiveDictionary, stateRef.current.enabledModels)
+                        .then(newTerms => {
+                            if (newTerms && newTerms.length > 0) {
+                                setDiscoveredTerms(prev => {
+                                    const existingKeys = new Set(prev.map(p => p.raw));
+                                    const filtered = newTerms.filter(t => !existingKeys.has(t.raw));
+                                    return [...prev, ...filtered];
+                                });
+                            }
+                        })
+                        .catch(() => {});
+                  }
               }
           }
 
@@ -1172,14 +1127,33 @@ const App: React.FC = () => {
                               usedModel: model
                           };
                       }
+                      // === SPRINT 1: A4 — Post-process bản dịch ===
+                      const cleaned = postProcessVietnamese(translated);
+                      const rawCount = countForeignChars(cleaned);
+
+                      // === SPRINT 3: B6 — Lưu vào Translation Cache ===
+                      if (isCacheEnabled) {
+                          generateContentHash(f.content, promptToUse, effectiveDictionary)
+                            .then(hash => setCachedTranslation(hash, cleaned, model))
+                            .catch(() => {});
+                      }
+
+                      // === SPRINT 1: B1 — Ghi nhận chars đã dịch để tính speed ===
+                      const charsAdded = f.originalCharCount;
+                      translatedCharsRef.current += charsAdded;
+                      speedSamplesRef.current.push({ time: Date.now(), chars: charsAdded });
+                      const cutoff = Date.now() - 300000;
+                      speedSamplesRef.current = speedSamplesRef.current.filter(s => s.time > cutoff);
+                      setTranslatedCharsTotal(translatedCharsRef.current);
+
                       return {
                           ...f,
                           status: FileStatus.COMPLETED,
-                          translatedContent: translated,
-                          remainingRawCharCount: countForeignChars(translated),
-                          usedModel: model
+                          translatedContent: cleaned,
+                          remainingRawCharCount: rawCount,
+                          usedModel: isTwoPassMode ? `${model} (2-Pass)` : model
                       };
-                  } else {
+                  } else if (!cachedHits.has(f.id)) {
                       return { ...f, status: FileStatus.ERROR, errorMessage: "Lỗi Batch", retryCount: f.retryCount + 1 };
                   }
               }
@@ -1191,7 +1165,7 @@ const App: React.FC = () => {
       } finally {
           setActiveBatches(prev => Math.max(0, prev - 1));
       }
-  }, [promptTemplate, effectiveDictionary, storyInfo.contextNotes]);
+  }, [promptTemplate, effectiveDictionary, storyInfo.contextNotes, isCacheEnabled, isTwoPassMode]);
 
   useEffect(() => {
     if (!isProcessing) return;
@@ -1199,7 +1173,7 @@ const App: React.FC = () => {
     // HARD STOP if all models depleted
     if (!quotaManager.hasAvailableModels(stateRef.current.enabledModels)) {
         setIsProcessing(false);
-        setIsSmartAutoMode(false); // Disable smart mode on hard stop
+        setIsSmartAutoMode(false);
         addToast("Tất cả Model đã hết Quota. Đã dừng quy trình.", "error");
         saveSession();
         setEndTime(Date.now());
@@ -1207,7 +1181,10 @@ const App: React.FC = () => {
         return;
     }
 
-    if (activeBatches < MAX_CONCURRENCY && processingQueue.length > 0) {
+    // === SPRINT 1: B1 — Adaptive Concurrency ===
+    const currentConcurrency = getAdaptiveConcurrency();
+
+    if (activeBatches < currentConcurrency && processingQueue.length > 0) {
         const nextBatch: string[] = [];
         let currentBatchChars = 0;
         
@@ -1603,13 +1580,81 @@ const App: React.FC = () => {
       setSelectedFiles(newSelected);
       addToast(`Đã chọn ${end - start + 1} file`, 'info');
   };
+  // === SPRINT 2: C2 — Side-by-side Editor State & Handlers ===
+  const [isPolishingInEditor, setIsPolishingInEditor] = useState<boolean>(false);
+
   const openEditor = (file: FileItem) => { 
       setEditingFileId(file.id); 
       setEditContent(file.translatedContent || ""); 
-      setIsHighlightMode(false); // Reset highlight mode
+      setIsHighlightMode(false);
   };
-  const saveEditor = () => { if (editingFileId) { setFiles(prev => prev.map(f => f.id === editingFileId ? { ...f, translatedContent: editContent } : f)); setEditingFileId(null); addToast("Đã lưu", "success"); } };
+
+  const saveEditor = () => { 
+      if (editingFileId) { 
+          const rawCount = countForeignChars(editContent);
+          setFiles(prev => prev.map(f => f.id === editingFileId ? { ...f, translatedContent: editContent, remainingRawCharCount: rawCount } : f)); 
+          setEditingFileId(null); 
+          addToast("Đã lưu bản dịch", "success"); 
+      } 
+  };
+
+  const saveCurrentEditingFileSilently = () => {
+      if (editingFileId) {
+          const rawCount = countForeignChars(editContent);
+          setFiles(prev => prev.map(f => f.id === editingFileId ? { ...f, translatedContent: editContent, remainingRawCharCount: rawCount } : f));
+      }
+  };
+
+  const goToPrevChapter = () => {
+      if (!editingFileId || files.length === 0) return;
+      saveCurrentEditingFileSilently();
+      const currentIndex = files.findIndex(f => f.id === editingFileId);
+      if (currentIndex > 0) {
+          const prevFile = files[currentIndex - 1];
+          setEditingFileId(prevFile.id);
+          setEditContent(prevFile.translatedContent || "");
+          setIsHighlightMode(false);
+      } else {
+          addToast("Đã ở chương đầu tiên", "info");
+      }
+  };
+
+  const goToNextChapter = () => {
+      if (!editingFileId || files.length === 0) return;
+      saveCurrentEditingFileSilently();
+      const currentIndex = files.findIndex(f => f.id === editingFileId);
+      if (currentIndex >= 0 && currentIndex < files.length - 1) {
+          const nextFile = files[currentIndex + 1];
+          setEditingFileId(nextFile.id);
+          setEditContent(nextFile.translatedContent || "");
+          setIsHighlightMode(false);
+      } else {
+          addToast("Đã ở chương cuối cùng", "info");
+      }
+  };
+
+  const handleEditorPolish = async () => {
+      if (!editContent || !editContent.trim()) {
+          addToast("Nội dung dịch đang trống", "error");
+          return;
+      }
+      if (isPolishingInEditor) return;
+      setIsPolishingInEditor(true);
+      addToast("AI đang trau chuốt câu từ...", "info");
+      try {
+          const polished = await polishText(editContent, effectiveDictionary, stateRef.current.enabledModels);
+          const cleaned = postProcessVietnamese(polished);
+          setEditContent(cleaned);
+          addToast("Đã trau chuốt hoàn tất!", "success");
+      } catch (err: any) {
+          addToast(`Lỗi trau chuốt: ${err.message}`, "error");
+      } finally {
+          setIsPolishingInEditor(false);
+      }
+  };
+
   const copyToClipboard = async () => { await navigator.clipboard.writeText(editContent); addToast("Đã copy", "success"); };
+
   const retrySingleFile = (id: string) => { setErrorFileId(null); setFiles(prev => prev.map(f => f.id === id ? { ...f, status: FileStatus.IDLE, retryCount: 0 } : f)); setProcessingQueue(prev => [...prev, id]); setIsProcessing(true); };
   
   const requestRetranslateSingle = (e: React.MouseEvent, id: string) => {
@@ -1637,6 +1682,153 @@ const App: React.FC = () => {
       setStoryInfo(prev => ({ ...prev, contextNotes: prev.contextNotes ? (prev.contextNotes.trim() + "\n\n" + contextBlock) : contextBlock }));
       setShowContextBuilder(false);
       addToast("Đã thêm hồ sơ vào Ngữ cảnh", "success");
+  };
+
+  // === SPRINT 3: C3 — Multi-Project Handlers ===
+  const loadProjects = useCallback(async () => {
+      const list = await getProjectsList();
+      setProjectsList(list);
+  }, []);
+
+  const handleSaveCurrentProjectMeta = async (projId = currentProjectId) => {
+      const completed = files.filter(f => f.status === FileStatus.COMPLETED).length;
+      const projectItem: ProjectItem = {
+          id: projId,
+          title: storyInfo.title || 'Truyện chưa đặt tên',
+          author: storyInfo.author || 'Chưa rõ',
+          coverPreviewUrl: coverPreviewUrl,
+          totalFiles: files.length,
+          completedFiles: completed,
+          lastUpdated: new Date().toISOString(),
+          storageKey: `session_${projId}`
+      };
+      await saveProjectItem(projectItem);
+      await loadProjects();
+  };
+
+  const handleSwitchProject = async (targetProject: ProjectItem) => {
+      await saveSession();
+      await handleSaveCurrentProjectMeta(currentProjectId);
+
+      try {
+          const targetKey = targetProject.storageKey || `session_${targetProject.id}`;
+          const data = await loadFromStorage(targetKey);
+          if (data) {
+              setFiles(data.files || []);
+              setPromptTemplate(data.promptTemplate || DEFAULT_PROMPT);
+              setStoryInfo(data.storyInfo || { title: targetProject.title, author: targetProject.author, languages: ['Convert thô'], genres: ['Tiên Hiệp'], mcPersonality: [], worldSetting: [], sectFlow: [], contextNotes: '' });
+              setAdditionalDictionary(data.additionalDictionary || '');
+          } else {
+              setFiles([]);
+              setStoryInfo({ title: targetProject.title, author: targetProject.author, languages: ['Convert thô'], genres: ['Tiên Hiệp'], mcPersonality: [], worldSetting: [], sectFlow: [], contextNotes: '' });
+          }
+          setCurrentProjectId(targetProject.id);
+          try { localStorage.setItem('current_project_id', targetProject.id); } catch {}
+          setShowProjectsModal(false);
+          addToast(`Đã chuyển sang dự án "${targetProject.title}"`, 'success');
+      } catch (err: any) {
+          addToast(`Lỗi chuyển dự án: ${err.message}`, 'error');
+      }
+  };
+
+  const handleCreateNewProject = async () => {
+      if (!newProjectTitle.trim()) {
+          addToast("Vui lòng nhập tên dự án mới", 'error');
+          return;
+      }
+      await saveSession();
+      await handleSaveCurrentProjectMeta(currentProjectId);
+
+      const newId = crypto.randomUUID();
+      const newProj: ProjectItem = {
+          id: newId,
+          title: newProjectTitle.trim(),
+          author: newProjectAuthor.trim() || 'Chưa rõ',
+          coverPreviewUrl: null,
+          totalFiles: 0,
+          completedFiles: 0,
+          lastUpdated: new Date().toISOString(),
+          storageKey: `session_${newId}`
+      };
+
+      await saveProjectItem(newProj);
+      setFiles([]);
+      setStoryInfo({ title: newProj.title, author: newProj.author, languages: ['Convert thô'], genres: ['Tiên Hiệp'], mcPersonality: [], worldSetting: [], sectFlow: [], contextNotes: '' });
+      setCoverImage(null);
+      setCoverPreviewUrl(null);
+      setAdditionalDictionary('');
+      setCurrentProjectId(newId);
+      try { localStorage.setItem('current_project_id', newId); } catch {}
+
+      setNewProjectTitle('');
+      setNewProjectAuthor('');
+      setShowProjectsModal(false);
+      await loadProjects();
+      addToast(`Đã tạo và mở dự án mới: "${newProj.title}"`, 'success');
+  };
+
+  const handleDeleteProject = async (projId: string, storageKey: string) => {
+      if (projId === currentProjectId) {
+          addToast("Không thể xóa dự án đang mở", 'error');
+          return;
+      }
+      await deleteProjectItem(projId, storageKey);
+      await loadProjects();
+      addToast("Đã xóa dự án thành công", 'info');
+  };
+
+  // === SPRINT 3: A2 — Dynamic Glossary Handlers ===
+  const handleExtractGlossaryManual = async () => {
+      const completedFiles = files.filter(f => f.status === FileStatus.COMPLETED && f.translatedContent);
+      if (completedFiles.length === 0) {
+          addToast("Chưa có chương nào dịch xong để quét thuật ngữ", 'error');
+          return;
+      }
+      setIsExtractingGlossary(true);
+      addToast("AI đang quét và trích xuất thuật ngữ mới...", 'info');
+      try {
+          const sample = completedFiles.slice(0, 3);
+          let allNewTerms: DynamicGlossaryEntry[] = [];
+          for (const f of sample) {
+              const terms = await extractGlossaryTerms(f.content, f.translatedContent!, effectiveDictionary, stateRef.current.enabledModels);
+              allNewTerms = [...allNewTerms, ...terms];
+          }
+          if (allNewTerms.length > 0) {
+              setDiscoveredTerms(prev => {
+                  const existing = new Set(prev.map(p => p.raw));
+                  const filtered = allNewTerms.filter(t => !existing.has(t.raw));
+                  return [...prev, ...filtered];
+              });
+              setShowGlossaryModal(true);
+              addToast(`Đã tìm thấy ${allNewTerms.length} thuật ngữ mới!`, 'success');
+          } else {
+              addToast("Không phát hiện thêm thuật ngữ mới nào ngoài từ điển", 'info');
+          }
+      } catch (err: any) {
+          addToast(`Lỗi quét thuật ngữ: ${err.message}`, 'error');
+      } finally {
+          setIsExtractingGlossary(false);
+      }
+  };
+
+  const handleAcceptGlossaryTerm = (term: DynamicGlossaryEntry) => {
+      const entry = `${term.raw}=${term.translated}`;
+      setAdditionalDictionary(prev => (prev ? prev + '\n' + entry : entry));
+      setDiscoveredTerms(prev => prev.filter(t => t.raw !== term.raw));
+      addToast(`Đã thêm: ${entry}`, 'success');
+  };
+
+  const handleAcceptAllGlossaryTerms = () => {
+      if (discoveredTerms.length === 0) return;
+      const entries = discoveredTerms.map(t => `${t.raw}=${t.translated}`).join('\n');
+      setAdditionalDictionary(prev => (prev ? prev + '\n' + entries : entries));
+      addToast(`Đã thêm ${discoveredTerms.length} thuật ngữ vào Từ điển!`, 'success');
+      setDiscoveredTerms([]);
+      setShowGlossaryModal(false);
+  };
+
+  const handleDismissGlossaryTerm = (raw: string) => {
+      setDiscoveredTerms(prev => prev.filter(t => t.raw !== raw));
   };
 
   // --- NEW: Find & Replace Logic ---
@@ -1738,9 +1930,69 @@ const App: React.FC = () => {
   const errorFile = useMemo(() => files.find(f => f.id === errorFileId), [files, errorFileId]);
   const editingFile = useMemo(() => files.find(f => f.id === editingFileId), [files, editingFileId]);
 
+  // === SPRINT 1 & 2: Keyboard Shortcuts ===
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Editor specific shortcuts
+      if (editingFileId) {
+        if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+          e.preventDefault();
+          saveEditor();
+          return;
+        }
+        if (e.altKey && e.key === 'ArrowLeft') {
+          e.preventDefault();
+          goToPrevChapter();
+          return;
+        }
+        if (e.altKey && e.key === 'ArrowRight') {
+          e.preventDefault();
+          goToNextChapter();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          saveCurrentEditingFileSilently();
+          setEditingFileId(null);
+          return;
+        }
+      }
+
+      // Global shortcuts (bỏ qua nếu đang gõ trong input / textarea bên ngoài)
+      const tag = (e.target as HTMLElement)?.tagName;
+      const isEditing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable;
+
+      if (e.ctrlKey || e.metaKey) {
+        switch (e.key) {
+          case 'Enter': // Ctrl+Enter — Bắt đầu / Dừng dịch
+            e.preventDefault();
+            if (isProcessing) stopProcessing();
+            else handleStartButton();
+            break;
+          case 'f': case 'F': // Ctrl+F — Find & Replace
+            if (!isEditing) { e.preventDefault(); setShowFindReplace(true); }
+            break;
+          case 'd': case 'D': // Ctrl+D — Dark mode toggle
+            e.preventDefault();
+            setIsDarkMode(prev => !prev);
+            break;
+          case 'a': case 'A': // Ctrl+A — Chọn tất cả file
+            if (!isEditing) { e.preventDefault(); selectAll(); }
+            break;
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isProcessing, stopProcessing, handleStartButton, selectAll, editingFileId, saveEditor, goToPrevChapter, goToNextChapter]); // eslint-disable-line
+
   return (
     <div 
-        className="min-h-screen flex flex-col font-sans text-slate-800 pb-32 relative overflow-hidden"
+        className={`min-h-screen flex flex-col font-sans pb-32 relative overflow-hidden transition-colors duration-300 ${
+          isDarkMode 
+            ? 'bg-slate-950 text-slate-100' 
+            : 'bg-slate-50 text-slate-800'
+        }`}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
@@ -1850,728 +2102,309 @@ const App: React.FC = () => {
             
             <div className="h-8 w-px bg-slate-200 mx-1 hidden sm:block"></div>
             
-            {/* NEW HEADER BUTTONS */}
-            <button onClick={() => setShowPasteModal(true)} className="p-3 rounded-full border border-white bg-white/80 text-slate-600 hover:text-orange-600 hover:bg-orange-50 shadow-sm transition-all active:scale-95" title="Paste văn bản">
+            {/* SPRINT 3: PROJECTS & GLOSSARY HEADER BUTTONS */}
+            <button 
+                onClick={() => { loadProjects(); setShowProjectsModal(true); }} 
+                className="p-3 rounded-full border border-white dark:border-slate-800 bg-white/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-700 shadow-sm transition-all active:scale-95 flex items-center gap-1.5" 
+                title="Quản lý dự án truyện (Multi-Project)"
+            >
+                <FolderOpen className="w-5 h-5 text-indigo-500" />
+            </button>
+
+            <button 
+                onClick={() => setShowGlossaryModal(true)} 
+                className="relative p-3 rounded-full border border-white dark:border-slate-800 bg-white/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-purple-600 hover:bg-purple-50 dark:hover:bg-slate-700 shadow-sm transition-all active:scale-95" 
+                title="Thuật ngữ động đã học (Dynamic Glossary)"
+            >
+                <BookOpen className="w-5 h-5 text-purple-500" />
+                {discoveredTerms.length > 0 && (
+                    <span className="absolute -top-1 -right-1 bg-purple-600 text-white text-[10px] font-bold w-5 h-5 rounded-full flex items-center justify-center animate-bounce shadow-sm">
+                        {discoveredTerms.length}
+                    </span>
+                )}
+            </button>
+
+            <button onClick={() => setShowPasteModal(true)} className="p-3 rounded-full border border-white dark:border-slate-800 bg-white/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-orange-600 hover:bg-orange-50 dark:hover:bg-slate-700 shadow-sm transition-all active:scale-95" title="Paste văn bản">
                 <Clipboard className="w-5 h-5" />
             </button>
 
-            <label className="p-3 rounded-full border border-white bg-white/80 text-slate-600 hover:text-sky-600 hover:bg-sky-50 shadow-sm transition-all active:scale-95 cursor-pointer" title="Tải file lên">
+            <label className="p-3 rounded-full border border-white dark:border-slate-800 bg-white/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-slate-700 shadow-sm transition-all active:scale-95 cursor-pointer" title="Tải file lên">
                 <Upload className="w-5 h-5" />
                 <input type="file" multiple accept=".txt,.zip,.epub,.docx,.doc" className="hidden" onChange={handleFileUpload} />
             </label>
 
             {!isProcessing ? (
-                 <button onClick={handleStartButton} disabled={files.length === 0} className={`p-3 rounded-full border border-white shadow-sm transition-all active:scale-95 ${files.length === 0 ? 'bg-slate-100 text-slate-300 cursor-not-allowed' : 'bg-white/80 text-emerald-600 hover:bg-emerald-50 hover:text-emerald-700'}`} title="Bắt đầu dịch">
+                 <button onClick={handleStartButton} disabled={files.length === 0} className={`p-3 rounded-full border border-white dark:border-slate-800 shadow-sm transition-all active:scale-95 ${files.length === 0 ? 'bg-slate-100 dark:bg-slate-800 text-slate-300 dark:text-slate-600 cursor-not-allowed' : 'bg-white/80 dark:bg-slate-800 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-slate-700 hover:text-emerald-700'}`} title="Bắt đầu dịch">
                      <Play className="w-5 h-5 fill-current" />
                  </button>
             ) : (
-                 <button onClick={stopProcessing} className="p-3 rounded-full border border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100 shadow-sm transition-all active:scale-95" title="Dừng lại">
+                 <button onClick={stopProcessing} className="p-3 rounded-full border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 text-rose-600 hover:bg-rose-100 shadow-sm transition-all active:scale-95" title="Dừng lại">
                      <Loader2 className="w-5 h-5 animate-spin" />
                  </button>
             )}
 
-            <div className="h-8 w-px bg-slate-200 mx-1 hidden sm:block"></div>
+            <div className="h-8 w-px bg-slate-200 dark:bg-slate-800 mx-1 hidden sm:block"></div>
 
             {/* LOG BUTTON */}
-            <button onClick={() => setShowLogs(true)} className={`p-3 rounded-full border transition-all active:scale-95 shadow-sm hover:shadow-md ${showLogs ? 'bg-indigo-500 text-white border-indigo-400' : 'bg-white/80 border-white text-slate-600 hover:text-indigo-600'}`} title="Nhật ký hệ thống">
+            <button onClick={() => setShowLogs(true)} className={`p-3 rounded-full border transition-all active:scale-95 shadow-sm hover:shadow-md ${showLogs ? 'bg-indigo-500 text-white border-indigo-400' : 'bg-white/80 dark:bg-slate-800 border-white dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:text-indigo-600'}`} title="Nhật ký hệ thống">
                 <ScrollText className="w-5 h-5" />
             </button>
-            <button onClick={() => setShowSettings(!showSettings)} className={`p-3 rounded-full border transition-all active:scale-95 shadow-sm hover:shadow-md ${showSettings ? 'bg-sky-500 text-white border-sky-400' : 'bg-white/80 border-white text-slate-600 hover:text-sky-600'}`}>
-                {showSettings ? <PanelRightClose className="w-5 h-5" /> : <PanelRightOpen className="w-5 h-5" />}
+            {/* DARK MODE TOGGLE */}
+            <button 
+                onClick={() => setIsDarkMode(prev => !prev)} 
+                className={`p-3 rounded-full border transition-all active:scale-95 shadow-sm hover:shadow-md ${isDarkMode ? 'bg-amber-500/20 text-amber-400 border-amber-500/30 hover:bg-amber-500/30' : 'bg-white/80 dark:bg-slate-800 border-white dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:text-amber-500'}`} 
+                title={isDarkMode ? "Chế độ Sáng (Ctrl+D)" : "Chế độ Tối (Ctrl+D)"}
+            >
+                {isDarkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
             </button>
         </div>
       </header>
 
-      {/* SIDEBAR */}
-      <div className="flex flex-1 overflow-hidden relative mx-6 mb-6 gap-6">
-        <aside className={`glass-panel rounded-3xl flex flex-col z-20 transition-all duration-500 ease-[cubic-bezier(0.25,1,0.5,1)] ${showSettings ? 'w-[450px] translate-x-0 opacity-100 shadow-xl' : 'w-0 -translate-x-full opacity-0 overflow-hidden border-0'}`}>
-            <div className="h-full overflow-y-auto custom-scrollbar p-6 space-y-8">
-                {/* AI Models Section */}
-                <div className="space-y-4">
-                    <div className="flex items-center justify-between text-slate-800 pb-2 border-b border-slate-200/60">
-                        <div className="flex items-center gap-2"><Cpu className="w-4 h-4 text-sky-500" /><h2 className="text-sm font-display font-bold uppercase tracking-wider">Trạng Thái AI</h2></div>
-                        <div className="flex items-center gap-2">
-                            <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-1 rounded-lg border border-indigo-100 shadow-sm" title="Model hoạt động / Tổng model bật">
-                                {enabledModels.filter(m => quotaManager.isModelAvailable(m)).length}/{enabledModels.length}
-                            </span>
-                            <button onClick={handleManualResetQuota} className="text-[10px] bg-slate-50 hover:bg-white text-slate-500 hover:text-sky-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-sky-200 font-bold transition-all flex items-center gap-1 shadow-sm" title="Bấm để reset đếm ngày nếu qua 15:00 mà chưa tự reset">
-                                <RefreshCw className="w-3 h-3" /> Check / Reset
-                            </button>
-                        </div>
-                    </div>
-                    <div className="space-y-3">
-                        {modelConfigs.map(config => {
-                            const isEnabled = enabledModels.includes(config.id);
-                            const usage = modelUsages[config.id] || { requestsToday: 0, recentRequests: [], cooldownUntil: 0, isDepleted: false };
-                            const now = Date.now();
-                            const rpmCount = usage.recentRequests ? usage.recentRequests.filter((t: number) => now - t < 60000).length : 0;
-                            const cooldownSeconds = Math.max(0, Math.ceil((usage.cooldownUntil - now) / 1000));
-                            const dailyPercentage = Math.min(100, Math.round((usage.requestsToday / config.rpdLimit) * 100));
+      {/* TABS HEADER */}
+      <div className="flex justify-center mb-6 z-20 relative mx-6">
+          <div className="bg-white/60 dark:bg-slate-800/60 p-1.5 rounded-2xl shadow-sm backdrop-blur-md border border-white/50 dark:border-slate-700/50 flex gap-2 w-full max-w-xl">
+              <button 
+                  onClick={() => setActiveTab('config')}
+                  className={`flex-1 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition-all duration-300 ${activeTab === 'config' ? 'bg-indigo-500 text-white shadow-md' : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-700'}`}
+              >
+                  <Settings className="w-4 h-4" /> Cấu Hình & Chức Năng
+              </button>
+              <button 
+                  onClick={() => setActiveTab('chapters')}
+                  className={`flex-1 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition-all duration-300 ${activeTab === 'chapters' ? 'bg-sky-500 text-white shadow-md' : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-700'}`}
+              >
+                  <BookOpen className="w-4 h-4" /> Danh Sách Chương
+              </button>
+          </div>
+      </div>
 
-                            let statusColor = "bg-emerald-100 text-emerald-600";
-                            let statusText = "Ready";
-                            
-                            if (usage.isDepleted) {
-                                statusColor = "bg-rose-100 text-rose-600";
-                                statusText = "Hết RPD";
-                            } else if (cooldownSeconds > 0) {
-                                statusColor = "bg-amber-100 text-amber-600";
-                                statusText = `Cooling ${cooldownSeconds}s`;
-                            }
-
-                            return (
-                                <div key={config.id} className={`p-3 rounded-xl border transition-all ${isEnabled ? 'bg-white border-slate-200 shadow-sm' : 'bg-slate-50 border-transparent opacity-60'}`}>
-                                    <div className="flex items-start justify-between mb-2">
-                                        <div className="flex items-center gap-2 max-w-[70%]">
-                                            <input type="checkbox" checked={isEnabled} onChange={() => toggleModel(config.id)} className="w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer shrink-0"/>
-                                            <span className={`text-xs font-bold truncate ${isEnabled ? 'text-slate-700' : 'text-slate-400'}`}>{config.name}</span>
-                                        </div>
-                                        <div className="flex items-center gap-1">
-                                            <button 
-                                                onClick={() => handleTestModel(config.id)} 
-                                                disabled={!!testingModelId}
-                                                className="p-1 hover:bg-slate-100 rounded text-slate-400 hover:text-sky-600"
-                                                title="Kiểm tra kết nối"
-                                            >
-                                                {testingModelId === config.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Zap className="w-3 h-3" />}
-                                            </button>
-                                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider ${statusColor}`}>{statusText}</span>
-                                        </div>
-                                    </div>
-                                    
-                                    <div className="space-y-1.5 px-1">
-                                        <div className="flex justify-between items-center text-[10px] text-slate-500 font-medium">
-                                            <span>Giới hạn ngày</span>
-                                            <span className={dailyPercentage > 90 ? "text-rose-500" : "text-slate-700"}>{usage.requestsToday}/{config.rpdLimit}</span>
-                                        </div>
-                                        <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
-                                            <div 
-                                                className={`h-full rounded-full transition-all duration-500 ${dailyPercentage > 90 ? 'bg-rose-500' : dailyPercentage > 75 ? 'bg-amber-500' : 'bg-emerald-500'}`} 
-                                                style={{ width: `${dailyPercentage}%` }}
-                                            />
-                                        </div>
-                                        <div className="flex justify-between items-center text-[10px] text-slate-500 font-medium pt-0.5">
-                                            <span>Tốc độ (RPM)</span>
-                                            <div className="flex items-center gap-1">
-                                                {rpmCount >= config.rpmLimit && <AlertCircle className="w-3 h-3 text-amber-500" />}
-                                                <span className={rpmCount >= config.rpmLimit ? "text-amber-500" : "text-slate-700"}>{rpmCount}/{config.rpmLimit}</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
-                </div>
-
-                {/* ... (Rest of sidebar components) ... */}
-                {/* Story Info Section */}
-                <div className="space-y-4">
-                    <div className="flex items-center gap-2 text-slate-800 pb-2 border-b border-slate-200/60"><Feather className="w-4 h-4 text-indigo-500" /><h2 className="text-sm font-display font-bold uppercase tracking-wider">Thông Tin Truyện</h2></div>
-                    <div className="space-y-3">
-                        <div className="flex gap-3">
-                            <label className="w-20 h-24 shrink-0 bg-slate-100 rounded-xl border border-dashed border-slate-300 flex flex-col items-center justify-center cursor-pointer hover:bg-slate-200 transition-colors relative overflow-hidden group">
-                                {coverPreviewUrl ? (
-                                    <img src={coverPreviewUrl} alt="Cover" className="w-full h-full object-cover" />
-                                ) : (
-                                    <>
-                                        <ImageIcon className="w-6 h-6 text-slate-400 mb-1" />
-                                        <span className="text-[9px] text-slate-400 font-bold uppercase">Cover</span>
-                                    </>
-                                )}
-                                <div className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                                    <Upload className="w-5 h-5 text-white" />
-                                </div>
-                                <input type="file" accept="image/*" className="hidden" onChange={handleCoverUpload} />
-                            </label>
-                            
-                            <div className="flex-1 space-y-3">
-                                <input type="text" className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-indigo-300" value={storyInfo.title} onChange={e => setStoryInfo({...storyInfo, title: e.target.value})} placeholder="Tên truyện..." />
-                                <input type="text" className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-indigo-300" value={storyInfo.author} onChange={e => setStoryInfo({...storyInfo, author: e.target.value})} placeholder="Tác giả..." />
-                            </div>
-                        </div>
-
-                        <div className="relative">
-                            <textarea className="w-full h-16 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs resize-none outline-none focus:ring-2 focus:ring-indigo-300" placeholder="Paste nhanh thông tin..." value={quickInput} onChange={e => setQuickInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && (e.preventDefault(), handleQuickParse())} />
-                            <button onClick={handleQuickParse} className="absolute bottom-2 right-2 p-1.5 bg-indigo-100 hover:bg-indigo-200 text-indigo-600 rounded-lg"><Wand2 className="w-3.5 h-3.5" /></button>
-                        </div>
-                        <div className="bg-slate-50/50 p-3 rounded-2xl border border-slate-100 space-y-4">
-                            <TagInput label="Ngôn ngữ" icon={<Globe className="w-3.5 h-3.5" />} options={AVAILABLE_LANGUAGES} selected={storyInfo.languages} onChange={v => setStoryInfo({...storyInfo, languages: v})} placeholder="Chọn..." />
-                            <TagInput label="Thể loại" icon={<Tags className="w-3.5 h-3.5" />} options={AVAILABLE_GENRES} selected={storyInfo.genres} onChange={v => setStoryInfo({...storyInfo, genres: v})} placeholder="+ Thể loại"/>
-                            <TagInput label="Tính cách Main" icon={<Users className="w-3.5 h-3.5" />} options={AVAILABLE_PERSONALITIES} selected={storyInfo.mcPersonality} onChange={v => setStoryInfo({...storyInfo, mcPersonality: v})} placeholder="+ Tính cách"/>
-                            <TagInput label="Bối cảnh" icon={<Palette className="w-3.5 h-3.5" />} options={AVAILABLE_SETTINGS} selected={storyInfo.worldSetting} onChange={v => setStoryInfo({...storyInfo, worldSetting: v})} placeholder="+ Bối cảnh"/>
-                            <TagInput label="Lưu phái" icon={<Sword className="w-3.5 h-3.5" />} options={AVAILABLE_FLOWS} selected={storyInfo.sectFlow} onChange={v => setStoryInfo({...storyInfo, sectFlow: v})} placeholder="+ Lưu phái"/>
-                        </div>
-                        <div className="bg-amber-50/50 p-3 rounded-2xl border border-amber-100">
-                             <div className="flex items-center justify-between mb-2">
-                                <label className="text-[10px] font-bold text-amber-600/80 uppercase flex items-center gap-1"><StickyNote className="w-3 h-3" /> Ngữ cảnh bổ sung</label>
-                                <div className="flex gap-1">
-                                    <button onClick={() => setShowContextBuilder(true)} className="text-[9px] font-bold text-white bg-amber-500 hover:bg-amber-600 px-2 py-1 rounded-lg flex items-center gap-1 shadow-sm"><Users className="w-3 h-3" /> Hồ Sơ</button>
-                                    <button onClick={handleAnalyzeContext} disabled={isAnalyzingContext} className="text-[9px] font-bold text-amber-600 bg-amber-100 hover:bg-amber-200 px-2 py-1 rounded-lg flex items-center gap-1">{isAnalyzingContext ? <Loader2 className="w-3 h-3 animate-spin" /> : <Brain className="w-3 h-3" />} AI Phân Tích</button>
-                                </div>
-                             </div>
-                             <textarea className="w-full h-20 bg-white/50 border-0 ring-1 ring-amber-200 rounded-xl text-xs p-2 resize-none focus:ring-2 focus:ring-amber-300 outline-none" placeholder="Ghi chú thêm..." value={storyInfo.contextNotes || ''} onChange={e => setStoryInfo({...storyInfo, contextNotes: e.target.value})}/>
-                        </div>
-                    </div>
-                </div>
-
-                {/* Prompt Section */}
-                <div className="space-y-4" ref={promptRef}>
-                     <div className="flex items-center justify-between text-slate-800 pb-2 border-b border-slate-200/60">
-                         <div className="flex items-center gap-2"><Zap className="w-4 h-4 text-amber-500" /><h2 className="text-sm font-display font-bold uppercase tracking-wider">Prompt</h2></div>
-                         <div className="flex gap-1">
-                             <label className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer" title="Tải Prompt"><Upload className="w-3.5 h-3.5 text-slate-400 hover:text-sky-600" /><input type="file" accept=".txt" className="hidden" onChange={handlePromptUpload} /></label>
-                             <button onClick={resetPrompt} className="p-1.5 hover:bg-slate-100 rounded-lg"><RotateCcw className="w-3.5 h-3.5 text-slate-400 hover:text-sky-600" /></button>
-                         </div>
-                     </div>
-                     <button onClick={handleOptimizePrompt} disabled={isOptimizingPrompt} className="w-full py-3 bg-gradient-to-r from-amber-400 to-orange-500 text-white rounded-xl text-xs font-bold shadow-lg shadow-orange-200/50 hover:shadow-orange-200/80 transition-all flex items-center justify-center gap-2">
-                        {isOptimizingPrompt ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wrench className="w-4 h-4" />} {isOptimizingPrompt ? "Đang Tối Ưu..." : "Tối Ưu Hóa Prompt (AI)"}
-                     </button>
-                     <div className="relative group">
-                         <div className="flex items-center justify-between mb-1">
-                             <span className="text-[10px] font-bold text-slate-400">Prompt hiện tại</span>
-                             <button onClick={() => setViewOriginalPrompt(!viewOriginalPrompt)} className="text-[10px] font-bold text-sky-600 hover:underline">{viewOriginalPrompt ? "Ẩn Prompt Gốc" : "Xem Prompt Gốc"}</button>
-                         </div>
-                         {viewOriginalPrompt && <textarea className="w-full h-32 px-3 py-2 mb-2 bg-slate-100 border-0 rounded-xl text-[10px] font-mono resize-none text-slate-500" value={DEFAULT_PROMPT} readOnly />}
-                         <textarea className="w-full h-40 px-4 py-3 bg-slate-50 border-0 ring-1 ring-slate-200 rounded-xl text-xs font-mono resize-none focus:ring-2 focus:ring-sky-300 outline-none text-slate-600" value={promptTemplate} onChange={e => setPromptTemplate(e.target.value)} placeholder="Dán Prompt tùy chỉnh vào đây..." />
-                     </div>
-                </div>
-
-                {/* Dictionary Section */}
-                <div className="space-y-4">
-                     <div className="flex items-center justify-between text-slate-800 pb-2 border-b border-slate-200/60">
-                         <div className="flex items-center gap-2"><BookA className="w-4 h-4 text-emerald-500" /><h2 className="text-sm font-display font-bold uppercase tracking-wider">Từ Điển</h2></div>
-                         <div className="flex gap-1">
-                             <label className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer" title="Tải Từ điển"><Upload className="w-3.5 h-3.5 text-slate-400 hover:text-sky-600" /><input type="file" multiple accept=".txt" className="hidden" onChange={handleDictionaryUpload} /></label>
-                         </div>
-                     </div>
-                     <div className="bg-emerald-50/50 p-3 rounded-2xl border border-emerald-100">
-                         <div className="flex items-center justify-between mb-2">
-                            <label className="text-[10px] font-bold text-emerald-600/80 uppercase">Tùy chỉnh</label>
-                            <button onClick={() => setDictTab(dictTab === 'custom' ? 'default' : 'custom')} className="text-[9px] font-bold text-emerald-600 hover:underline">{dictTab === 'custom' ? "Xem Mặc định" : "Xem Tùy chỉnh"}</button>
-                         </div>
-                         {dictTab === 'custom' ? (
-                             <textarea className="w-full h-32 bg-white/50 border-0 ring-1 ring-emerald-200 rounded-xl text-xs p-2 resize-none focus:ring-2 focus:ring-emerald-300 outline-none font-mono text-slate-600 whitespace-pre" placeholder="Trung=Việt" value={additionalDictionary} onChange={e => setAdditionalDictionary(e.target.value)} />
-                         ) : (
-                             <textarea className="w-full h-32 bg-slate-100 border-0 rounded-xl text-[10px] p-2 resize-none font-mono text-slate-500" value={DEFAULT_DICTIONARY} readOnly />
-                         )}
-                     </div>
-                </div>
-
-                {/* System Config - Updated Reset Button */}
-                <div className="space-y-4">
-                     <div className="flex items-center gap-2 text-slate-800 pb-2 border-b border-slate-200/60"><Settings className="w-4 h-4 text-slate-500" /><h2 className="text-sm font-display font-bold uppercase tracking-wider">Hệ Thống</h2></div>
-                    <div className="grid grid-cols-2 gap-3">
-                        <button onClick={handleExportSession} className="flex items-center justify-center gap-2 p-3 bg-white hover:bg-sky-50 border border-slate-200 hover:border-sky-200 rounded-xl transition-all shadow-sm group">
-                            <HardDriveDownload className="w-4 h-4 text-slate-400 group-hover:text-sky-600" /> <span className="text-xs font-bold text-slate-600 group-hover:text-sky-700">Backup</span>
-                        </button>
-                        <label className="flex items-center justify-center gap-2 p-3 bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 rounded-xl transition-all shadow-sm cursor-pointer group">
-                            <HardDriveUpload className="w-4 h-4 text-slate-400 group-hover:text-emerald-600" /> <span className="text-xs font-bold text-slate-600 group-hover:text-emerald-700">Restore</span>
-                            <input type="file" accept=".json" onChange={handleImportSession} className="hidden" />
-                        </label>
-                    </div>
-                    <button onClick={requestResetApp} className="w-full py-3 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl font-bold text-xs transition-colors flex items-center justify-center gap-2 border border-rose-100 hover:border-rose-200">
-                        <Trash2 className="w-4 h-4" /> Reset Data (Xóa Hết)
-                    </button>
-                </div>
-            </div>
-        </aside>
-
-        {/* ... (Main Content remains unchanged) ... */}
-        <main className="flex-1 flex flex-col min-w-0 relative gap-6">
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="glass-panel p-4 rounded-2xl flex flex-col justify-between h-24 relative overflow-hidden group">
-                     <div className="absolute right-0 top-0 p-3 opacity-10"><FileText className="w-12 h-12" /></div>
-                     <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Tổng số File</span>
-                     <span className="text-3xl font-display font-bold text-slate-700">{formatNumber(stats.total)}</span>
-                </div>
-                <div className="glass-panel p-4 rounded-2xl flex flex-col justify-between h-24 border-emerald-100 bg-emerald-50/30">
-                     <span className="text-xs font-bold text-emerald-600 uppercase tracking-wider">Hoàn thành</span>
-                     <span className="text-3xl font-display font-bold text-emerald-600">{formatNumber(stats.completed)}</span>
-                </div>
-                <div className="glass-panel p-4 rounded-2xl flex flex-col justify-between h-24 border-sky-100 bg-sky-50/30">
-                     <span className="text-xs font-bold text-sky-600 uppercase tracking-wider">Đang xử lý</span>
-                     <span className="text-3xl font-display font-bold text-sky-600">{formatNumber(stats.processing)}</span>
-                </div>
-                <div className="glass-panel p-4 rounded-2xl flex flex-col justify-between h-24 border-rose-100 bg-rose-50/30">
-                     <span className="text-xs font-bold text-rose-500 uppercase tracking-wider">Lỗi / Chờ</span>
-                     <div className="flex items-baseline gap-1">
-                        <span className="text-3xl font-display font-bold text-rose-500">{formatNumber(stats.failed)}</span>
-                        <span className="text-sm font-medium text-slate-400">/ {stats.pending}</span>
-                     </div>
-                </div>
-            </div>
-
-            {/* Timer & Progress */}
-            {(isProcessing || startTime) && (
-                 <div className="glass-panel px-6 py-3 rounded-2xl flex items-center justify-between animate-in slide-in-from-top-4">
-                     <div className="flex items-center gap-6 text-xs font-medium text-slate-500">
-                         <div className="flex items-center gap-2"><Clock className="w-4 h-4 text-sky-500" /> <span>Bắt đầu: {new Date(startTime!).toLocaleTimeString()}</span></div>
-                         <div className="flex items-center gap-2"><Hourglass className={`w-4 h-4 ${!endTime ? 'animate-spin text-amber-500' : 'text-slate-400'}`} /> 
-                            <span className="font-mono text-slate-700 text-sm font-bold">
-                                {(() => {
-                                    const end = endTime || Date.now();
-                                    const diff = Math.max(0, end - startTime!);
-                                    const h = Math.floor(diff / 3600000);
-                                    const m = Math.floor((diff % 3600000) / 60000);
-                                    const s = Math.floor((diff % 60000) / 1000);
-                                    return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-                                })()}
-                            </span>
-                         </div>
-                     </div>
-                     <div className="w-48 h-2 bg-slate-100 rounded-full overflow-hidden">
-                         <div className="h-full bg-gradient-to-r from-sky-400 to-indigo-500 transition-all duration-500" style={{ width: `${progressPercentage}%` }} />
-                     </div>
-                 </div>
-            )}
-
-            {/* Toolbar - Updated with Fix Raw Button and Counter */}
-            <div className="flex items-center justify-between gap-4">
-                <div className="flex items-center gap-2">
-                     <button onClick={selectAll} className="p-2.5 bg-white hover:bg-slate-50 rounded-xl border border-transparent hover:border-slate-200 text-slate-500 hover:text-sky-600 shadow-sm"><Square className="w-5 h-5" /></button>
-                     <div className="flex items-center bg-white rounded-xl p-1 shadow-sm border border-transparent hover:border-slate-200 transition-colors">
-                         <input type="number" placeholder="Start" className="w-12 px-2 py-1.5 text-center text-xs outline-none bg-transparent" value={rangeStart} onChange={(e) => setRangeStart(e.target.value)} />
-                         <ArrowRight className="w-3 h-3 text-slate-300" />
-                         <input type="number" placeholder="End" className="w-12 px-2 py-1.5 text-center text-xs outline-none bg-transparent" value={rangeEnd} onChange={(e) => setRangeEnd(e.target.value)} />
-                         <button onClick={handleRangeSelect} className="p-1.5 bg-slate-100 hover:bg-sky-100 text-slate-400 hover:text-sky-600 rounded-lg transition-colors"><Check className="w-3.5 h-3.5" /></button>
-                     </div>
-                     {selectedFiles.size > 0 && !isProcessing && (
-                         <button onClick={() => setShowRetranslateModal(true)} className="px-3 py-2 bg-white hover:bg-indigo-50 border border-transparent hover:border-indigo-200 text-slate-500 hover:text-indigo-600 rounded-xl shadow-sm transition-all flex items-center gap-2 text-xs font-bold">
-                             <RefreshCw className="w-4 h-4" /> Dịch Lại ({selectedFiles.size})
-                         </button>
-                     )}
-                     <button onClick={() => setShowFindReplace(true)} className="px-3 py-2 bg-white hover:bg-slate-50 border border-transparent hover:border-slate-200 text-slate-500 hover:text-sky-600 rounded-xl shadow-sm transition-all flex items-center gap-2 text-xs font-bold">
-                         <Search className="w-4 h-4" /> Tìm & Thay Thế
-                     </button>
-                     {/* STUCK FILE RESCUE BUTTON */}
-                     {!isProcessing && stats.processing > 0 && (
-                         <button onClick={handleResetStuck} className="px-4 py-2 bg-rose-100 text-rose-700 hover:bg-rose-200 rounded-xl text-xs font-bold transition-colors flex items-center gap-2 animate-pulse border border-rose-200">
-                             <RotateCcw className="w-3.5 h-3.5" /> Cứu {stats.processing} File Treo
-                         </button>
-                     )}
-                     {stats.failed > 0 && !isProcessing && (
-                         <button onClick={handleRetryAllFailed} className="px-4 py-2 bg-rose-50 text-rose-600 hover:bg-rose-100 rounded-xl text-xs font-bold transition-colors flex items-center gap-2"><RefreshCw className="w-3.5 h-3.5" /> Thử lại {stats.failed} lỗi</button>
-                     )}
-                     
-                     {/* Updated Smart Fix & Polish Button */}
-                     <button 
-                        onClick={runSmartAutomation} 
-                        disabled={isProcessing}
-                        className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 shadow-sm border group ${
-                            isProcessing 
-                            ? 'bg-slate-50 text-slate-400 border-slate-200 opacity-80' 
-                            : 'bg-purple-50 text-purple-600 hover:bg-purple-100 border-purple-200'
-                        }`}
-                     >
-                         {isProcessing ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                         ) : (
-                            <Sparkles className="w-3.5 h-3.5 group-hover:text-purple-700" />
-                         )}
-                         {isProcessing ? "Đang xử lý..." : "Smart Fix & Polish"}
-                         {stats.rawRemaining > 0 && !isProcessing && (
-                            <span className="ml-1 px-1.5 py-0.5 bg-rose-100 text-rose-600 rounded-full text-[10px] font-extrabold animate-pulse">
-                                {stats.rawRemaining}
-                            </span>
-                         )}
-                     </button>
-                </div>
-                <div className="flex items-center gap-2">
-                     <button onClick={() => setShowPasteModal(true)} className="p-2.5 text-slate-400 hover:text-orange-600 hover:bg-orange-50 rounded-xl transition-colors" title="Paste văn bản">
-                        <Clipboard className="w-5 h-5" />
-                     </button>
-                     <label className="p-2.5 text-slate-400 hover:text-sky-600 hover:bg-sky-50 rounded-xl transition-colors cursor-pointer" title="Thêm file">
-                        <Plus className="w-5 h-5" />
-                        <input type="file" multiple accept=".txt,.zip,.epub,.docx,.doc" className="hidden" onChange={handleFileUpload} />
-                     </label>
-                     <button onClick={handleSmartDelete} className="p-2.5 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-colors" title={selectedFiles.size > 0 ? `Xóa ${selectedFiles.size} chương` : "Xóa tất cả"}><Trash2 className="w-5 h-5" /></button>
-                     {!isProcessing ? (
-                         <button onClick={handleStartButton} className={`flex items-center gap-2 px-6 py-2.5 rounded-xl font-bold text-white shadow-lg shadow-sky-200/50 transition-all hover:-translate-y-0.5 active:translate-y-0 ${files.length === 0 ? 'bg-slate-300 cursor-not-allowed' : 'bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500'}`}>
-                             <Play className="w-4 h-4 fill-current" /> {selectedFiles.size > 0 ? `Dịch ${selectedFiles.size} File` : "Bắt Đầu"}
-                         </button>
-                     ) : (
-                         <button onClick={stopProcessing} className="flex items-center gap-2 px-6 py-2.5 rounded-xl font-bold text-white bg-gradient-to-r from-rose-400 to-rose-500 shadow-lg shadow-rose-200/50 hover:-translate-y-0.5">
-                             <Loader2 className="w-4 h-4 animate-spin" /> Dừng Lại
-                         </button>
-                     )}
-                </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto custom-scrollbar p-1">
-                {files.length === 0 ? (
-                    <div className="h-full flex flex-col items-center justify-center text-slate-400 border-2 border-dashed border-slate-300/50 rounded-3xl bg-white/30 transition-all hover:border-sky-300/50 hover:bg-sky-50/10">
-                        <div className="p-8 bg-white rounded-full shadow-lg shadow-sky-100 mb-6 animate-in zoom-in duration-500"><FileArchive className="w-16 h-16 text-sky-200" /></div>
-                        <h3 className="text-xl font-display font-bold text-slate-600 mb-2">Chưa có chương truyện nào</h3>
-                        <p className="text-sm text-slate-400 mb-8 max-w-xs text-center leading-relaxed">Kéo thả file .txt, .zip, .epub, .docx vào đây để bắt đầu dịch.</p>
-                        <div className="flex gap-3">
-                            <label className="group relative px-6 py-3 bg-gradient-to-r from-sky-500 to-blue-600 text-white rounded-2xl font-bold shadow-xl shadow-sky-200/50 hover:shadow-sky-300/60 transition-all cursor-pointer hover:-translate-y-1 active:translate-y-0 active:scale-95 flex items-center gap-2 overflow-hidden">
-                                <div className="absolute inset-0 bg-white/20 translate-y-full group-hover:translate-y-0 transition-transform duration-300"></div>
-                                <FileUp className="w-4 h-4" /> <span>Tải Truyện Lên</span>
-                                <input type="file" multiple accept=".txt,.zip,.epub,.docx,.doc" className="hidden" onChange={handleFileUpload} />
-                            </label>
-                            <button onClick={() => setShowPasteModal(true)} className="px-6 py-3 bg-white border border-slate-200 text-slate-600 hover:text-orange-600 hover:border-orange-200 rounded-2xl font-bold shadow-sm hover:shadow-md transition-all flex items-center gap-2">
-                                <Clipboard className="w-4 h-4" /> <span>Paste Văn Bản</span>
-                            </button>
-                        </div>
-                        <p className="text-[10px] font-medium text-slate-300 mt-6 uppercase tracking-widest">Hỗ trợ Batch Processing</p>
-                    </div>
-                ) : (
-                    <div className="grid gap-4 grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 pb-24">
-                        {files.map(file => {
-                            const isSelected = selectedFiles.has(file.id);
-                            // Visuals for Repairing state
-                            const isRepairing = file.status === FileStatus.REPAIRING;
-                            const isProcessing = file.status === FileStatus.PROCESSING;
-                            
-                            return (
-                                <div key={file.id} onClick={(e) => { if(!(e.target as HTMLElement).closest('button')) handleSelectFile(file.id, e.shiftKey) }} className={`group relative bg-white/80 backdrop-blur-sm p-4 rounded-2xl border transition-all duration-300 hover:shadow-lg cursor-pointer ${isSelected ? 'ring-2 ring-sky-400 border-sky-400 bg-sky-50/50' : 'border-white/50 hover:border-sky-200 shadow-sm'} ${(isProcessing || isRepairing) ? 'ring-1 ring-sky-300' : ''}`}>
-                                    <div className="flex items-start gap-4">
-                                        <div className={`w-12 h-12 rounded-2xl flex items-center justify-center flex-shrink-0 shadow-inner transition-transform group-hover:scale-105 ${
-                                            file.status === FileStatus.COMPLETED ? 'bg-emerald-100 text-emerald-600' : 
-                                            file.status === FileStatus.ERROR ? 'bg-rose-100 text-rose-500' : 
-                                            isRepairing ? 'bg-purple-100 text-purple-600 animate-pulse' :
-                                            isProcessing ? 'bg-sky-100 text-sky-600 animate-pulse' : 
-                                            'bg-slate-100 text-slate-400'}`}>
-                                            {file.status === FileStatus.COMPLETED ? <Check className="w-6 h-6" /> : 
-                                             file.status === FileStatus.ERROR ? <AlertTriangle className="w-6 h-6" /> : 
-                                             isRepairing ? <Hammer className="w-6 h-6 animate-bounce" /> :
-                                             isProcessing ? <Loader2 className="w-6 h-6 animate-spin" /> : 
-                                             <FileText className="w-6 h-6" />}
-                                        </div>
-                                        <div className="flex-1 min-w-0">
-                                            <div className="flex justify-between items-start mb-1">
-                                                <h3 className="font-bold text-slate-700 truncate text-sm flex-1 mr-2">{file.name}</h3>
-                                                {file.usedModel && (<span className="text-[9px] font-bold text-white bg-gradient-to-r from-indigo-500 to-purple-500 px-2 py-0.5 rounded-full shadow-sm font-mono flex items-center gap-1"><Activity className="w-3 h-3" /> {modelConfigs.find(m => m.id === file.usedModel)?.name.split('(')[0] || 'AI'}</span>)}
-                                            </div>
-                                            <div className="flex items-center gap-2 mb-2"><span className={`text-[10px] font-bold px-2 py-0.5 rounded-md uppercase tracking-wider ${file.status === FileStatus.COMPLETED ? 'bg-emerald-50 text-emerald-600' : file.status === FileStatus.ERROR ? 'bg-rose-50 text-rose-600' : isRepairing ? 'bg-purple-50 text-purple-600' : isProcessing ? 'bg-sky-50 text-sky-600' : 'bg-slate-100 text-slate-500'}`}>{file.status}</span></div>
-                                            <div className="flex items-center justify-between text-[10px] font-medium border-t border-slate-100 pt-2 mt-2">
-                                                <div className="flex flex-col"><span className="text-slate-400">Gốc</span><span className="text-slate-600">{formatNumber(file.originalCharCount)}</span></div>
-                                                {file.translatedContent && (<><ArrowRight className="w-3 h-3 text-slate-300" /><div className="flex flex-col text-right"><span className="text-slate-400">Dịch</span><span className="text-slate-600">{formatNumber(file.translatedContent.length)}</span></div></>)}
-                                            </div>
-                                            {(file.status === FileStatus.COMPLETED) && <div className="mt-1 flex justify-between items-center text-[10px]"><span className="text-slate-300 font-mono" title="Tỷ lệ độ dài">x{((file.translatedContent?.length || 0) / file.originalCharCount).toFixed(1)}</span><span className={file.remainingRawCharCount > 0 ? "text-rose-500 font-bold bg-rose-50 px-1 rounded" : "text-emerald-500"}>{file.remainingRawCharCount > 0 ? `${file.remainingRawCharCount} raw` : "Sạch 100%"}</span></div>}
-                                            {(isProcessing || isRepairing) && (<div className="mt-2 h-1 w-full bg-slate-100 rounded-full overflow-hidden"><div className={`h-full animate-[loading_1s_ease-in-out_infinite] w-1/2 rounded-full ${isRepairing ? 'bg-purple-500' : 'bg-sky-500'}`} /></div>)}
-                                        </div>
-                                    </div>
-                                    <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                                         <button onClick={(e) => requestRetranslateSingle(e, file.id)} className="p-1.5 bg-indigo-50 text-indigo-600 rounded-lg hover:bg-indigo-100" title="Dịch lại chương này"><RefreshCw className="w-3.5 h-3.5" /></button>
-                                         {file.status === FileStatus.ERROR && (<button onClick={(e) => {e.stopPropagation(); setErrorFileId(file.id)}} className="p-1.5 bg-rose-100 text-rose-600 rounded-lg hover:bg-rose-200"><Info className="w-3.5 h-3.5" /></button>)}
-                                         {file.status === FileStatus.COMPLETED && (<button onClick={(e) => {e.stopPropagation(); openEditor(file)}} className="p-1.5 bg-indigo-50 text-indigo-600 rounded-lg hover:bg-indigo-100"><Edit3 className="w-3.5 h-3.5" /></button>)}
-                                         <button onClick={(e) => {e.stopPropagation(); handleRemoveFile(file.id)}} className="p-1.5 bg-slate-100 text-slate-500 rounded-lg hover:bg-rose-50 hover:text-rose-600"><X className="w-3.5 h-3.5" /></button>
-                                    </div>
-                                    {isSelected && <div className="absolute top-0 right-0 p-2"><div className="w-3 h-3 bg-sky-500 rounded-full ring-2 ring-white"></div></div>}
-                                </div>
-                            );
-                        })}
-                    </div>
-                )}
-            </div>
-        </main>
+      {/* MAIN CONTENT AREA */}
+      <div className="flex flex-1 overflow-hidden relative mx-6 mb-6">
+        {/* TAB 1: CẤU HÌNH & CHỨC NĂNG */}
+        <ConfigTab 
+            activeTab={activeTab}
+            enabledModels={enabledModels}
+            modelConfigs={modelConfigs}
+            modelUsages={modelUsages}
+            testingModelId={testingModelId}
+            toggleModel={toggleModel}
+            handleTestModel={handleTestModel}
+            handleManualResetQuota={handleManualResetQuota}
+            isCacheEnabled={isCacheEnabled}
+            setIsCacheEnabled={setIsCacheEnabled}
+            cacheHitCount={cacheHitCount}
+            setCacheHitCount={setCacheHitCount}
+            clearTranslationCache={clearTranslationCache}
+            addToast={addToast}
+            isTwoPassMode={isTwoPassMode}
+            setIsTwoPassMode={setIsTwoPassMode}
+            discoveredTerms={discoveredTerms}
+            setShowGlossaryModal={setShowGlossaryModal}
+            isExtractingGlossary={isExtractingGlossary}
+            handleExtractGlossaryManual={handleExtractGlossaryManual}
+            files={files}
+            coverPreviewUrl={coverPreviewUrl}
+            handleCoverUpload={handleCoverUpload}
+            storyInfo={storyInfo}
+            setStoryInfo={setStoryInfo}
+            quickInput={quickInput}
+            setQuickInput={setQuickInput}
+            handleQuickParse={handleQuickParse}
+            setShowContextBuilder={setShowContextBuilder}
+            isAnalyzingContext={isAnalyzingContext}
+            handleAnalyzeContext={handleAnalyzeContext}
+            promptRef={promptRef}
+            handlePromptUpload={handlePromptUpload}
+            resetPrompt={resetPrompt}
+            isOptimizingPrompt={isOptimizingPrompt}
+            handleOptimizePrompt={handleOptimizePrompt}
+            viewOriginalPrompt={viewOriginalPrompt}
+            setViewOriginalPrompt={setViewOriginalPrompt}
+            promptTemplate={promptTemplate}
+            setPromptTemplate={setPromptTemplate}
+            handleDictionaryUpload={handleDictionaryUpload}
+            dictTab={dictTab}
+            setDictTab={setDictTab}
+            additionalDictionary={additionalDictionary}
+            setAdditionalDictionary={setAdditionalDictionary}
+            handleExportSession={handleExportSession}
+            handleImportSession={handleImportSession}
+            requestResetApp={requestResetApp}
+        />
+        {/* TAB 2: DANH SÁCH CHƯƠNG */}
+        <ChaptersTab
+            activeTab={activeTab}
+            stats={stats}
+            formatNumber={formatNumber}
+            isProcessing={isProcessing}
+            startTime={startTime}
+            endTime={endTime}
+            translationSpeed={translationSpeed}
+            eta={eta}
+            activeBatches={activeBatches}
+            getAdaptiveConcurrency={getAdaptiveConcurrency}
+            translatedCharsTotal={translatedCharsTotal}
+            progressPercentage={progressPercentage}
+            selectAll={selectAll}
+            rangeStart={rangeStart}
+            setRangeStart={setRangeStart}
+            rangeEnd={rangeEnd}
+            setRangeEnd={setRangeEnd}
+            handleRangeSelect={handleRangeSelect}
+            selectedFiles={selectedFiles}
+            setShowRetranslateModal={setShowRetranslateModal}
+            setShowFindReplace={setShowFindReplace}
+            handleResetStuck={handleResetStuck}
+            handleRetryAllFailed={handleRetryAllFailed}
+            runSmartAutomation={runSmartAutomation}
+            setShowPasteModal={setShowPasteModal}
+            handleFileUpload={handleFileUpload}
+            handleSmartDelete={handleSmartDelete}
+            handleStartButton={handleStartButton}
+            stopProcessing={stopProcessing}
+            files={files}
+            handleSelectFile={handleSelectFile}
+            modelConfigs={modelConfigs}
+            requestRetranslateSingle={requestRetranslateSingle}
+            setErrorFileId={setErrorFileId}
+            openEditor={openEditor}
+            handleRemoveFile={handleRemoveFile}
+        />
       </div>
       
       {/* ... (Rest of EPUB Modal, Context Builder, etc. remain unchanged) ... */}
-      {showEpubModal && (
-          <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-300">
-              <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden animate-in zoom-in-95 duration-200 border border-white/40 ring-1 ring-black/5">
-                  <div className="p-6">
-                      <div className="flex items-center gap-4 mb-6">
-                          <div className="w-12 h-12 rounded-2xl bg-indigo-100 text-indigo-600 flex items-center justify-center shrink-0">
-                              <Book className="w-6 h-6" />
-                          </div>
-                          <div>
-                              <h3 className="text-lg font-bold text-slate-800">Tạo Ebook (EPUB)</h3>
-                              <p className="text-xs text-slate-500">Xuất bản {files.filter(f => f.status === FileStatus.COMPLETED).length} chương đã dịch.</p>
-                          </div>
-                      </div>
-                      
-                      <div className="space-y-4 mb-6">
-                          <div className="flex gap-4">
-                              <label className="w-20 h-28 bg-slate-100 rounded-lg border border-dashed border-slate-300 overflow-hidden flex-shrink-0 cursor-pointer hover:bg-slate-200 transition-colors relative group">
-                                  {coverPreviewUrl ? (
-                                      <img src={coverPreviewUrl} alt="Cover" className="w-full h-full object-cover" />
-                                  ) : (
-                                      <div className="w-full h-full flex flex-col items-center justify-center text-slate-400">
-                                          <ImageIcon className="w-6 h-6 mb-1" />
-                                          <span className="text-[8px] font-bold uppercase">No Cover</span>
-                                      </div>
-                                  )}
-                                  <div className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                                      <Upload className="w-5 h-5 text-white" />
-                                  </div>
-                                  <input type="file" accept="image/*" className="hidden" onChange={handleCoverUpload} />
-                              </label>
-                              <div className="flex-1 space-y-3">
-                                  <div>
-                                      <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Tiêu đề Ebook</label>
-                                      <input type="text" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700 outline-none focus:ring-2 focus:ring-indigo-300" value={storyInfo.title} onChange={e => setStoryInfo({...storyInfo, title: e.target.value})} placeholder="Nhập tên truyện" />
-                                  </div>
-                                  <div>
-                                      <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Tác giả</label>
-                                      <input type="text" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700 outline-none focus:ring-2 focus:ring-indigo-300" value={storyInfo.author} onChange={e => setStoryInfo({...storyInfo, author: e.target.value})} placeholder="Nhập tên tác giả" />
-                                  </div>
-                              </div>
-                          </div>
-                          <div className="text-xs text-slate-500 bg-blue-50 p-3 rounded-xl border border-blue-100 flex gap-2">
-                              <Info className="w-4 h-4 text-blue-500 shrink-0" />
-                              <p>File EPUB sẽ được tạo tự động với Mục lục và Metadata chuẩn. Có thể đọc trên Apple Books, Google Play Books, Kindle (cần convert).</p>
-                          </div>
-                      </div>
+      <EpubModal
+          showEpubModal={showEpubModal}
+          setShowEpubModal={setShowEpubModal}
+          files={files}
+          coverPreviewUrl={coverPreviewUrl}
+          handleCoverUpload={handleCoverUpload}
+          storyInfo={storyInfo}
+          setStoryInfo={setStoryInfo}
+          isGeneratingEpub={isGeneratingEpub}
+          executeDownloadEpub={executeDownloadEpub}
+      />
 
-                      <div className="flex gap-3">
-                          <button onClick={() => setShowEpubModal(false)} className="flex-1 py-3 text-slate-500 font-bold hover:bg-slate-50 rounded-xl transition-colors text-xs border border-transparent hover:border-slate-200">Đóng</button>
-                          <button onClick={executeDownloadEpub} disabled={isGeneratingEpub} className="flex-[2] py-3 bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-400 hover:to-purple-500 text-white rounded-xl font-bold shadow-lg shadow-indigo-200/50 flex items-center justify-center gap-2 text-xs transition-all active:scale-95 disabled:opacity-70 disabled:cursor-not-allowed">
-                              {isGeneratingEpub ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                              {isGeneratingEpub ? "Đang đóng gói..." : "Tải Xuống Ngay"}
-                          </button>
-                      </div>
-                  </div>
-              </div>
-          </div>
-      )}
+      <ContextBuilderModal
+          showContextBuilder={showContextBuilder}
+          setShowContextBuilder={setShowContextBuilder}
+          newChar={newChar}
+          setNewChar={setNewChar}
+          addCharacter={addCharacter}
+          charProfiles={charProfiles}
+          removeCharacter={removeCharacter}
+          saveContextFromBuilder={saveContextFromBuilder}
+      />
 
-      {showContextBuilder && (
-          <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-300">
-               <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl h-[80vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200 border border-white/40 ring-1 ring-black/5 relative">
-                   <div className="px-6 py-4 border-b border-slate-100 flex justify-between items-center bg-gradient-to-r from-amber-50 to-orange-50">
-                       <div className="flex items-center gap-3">
-                           <div className="p-2 bg-white rounded-xl shadow-sm"><Users className="w-6 h-6 text-amber-500" /></div>
-                           <div><h3 className="font-display font-bold text-lg text-slate-800">Hồ Sơ Nhân Vật & Quan Hệ</h3><p className="text-xs text-slate-500">Giúp AI hiểu rõ Giới tính, Vai vế và cách Xưng hô</p></div>
-                       </div>
-                       <button onClick={() => setShowContextBuilder(false)} className="p-2 hover:bg-slate-100 rounded-full text-slate-400"><X className="w-5 h-5" /></button>
-                   </div>
-                   <div className="flex-1 overflow-y-auto p-6 bg-slate-50/50">
-                       <div className="space-y-6">
-                           <div className="bg-white p-4 rounded-2xl border border-slate-100 shadow-sm space-y-4">
-                               <div className="grid grid-cols-2 gap-4">
-                                   <div><label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1 block">Tên nhân vật</label><input type="text" className="w-full px-4 py-2.5 bg-slate-50 focus:bg-white ring-1 ring-slate-200 rounded-xl text-sm font-bold text-slate-700 outline-none focus:ring-2 focus:ring-amber-300 transition-all" value={newChar.name} onChange={e => setNewChar({...newChar, name: e.target.value})} placeholder="VD: Tiêu Viêm" /></div>
-                                   <div><label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1 block">Giới tính</label><select className="w-full px-4 py-2.5 bg-slate-50 focus:bg-white ring-1 ring-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-300 transition-all" value={newChar.gender} onChange={e => setNewChar({...newChar, gender: e.target.value as any})}><option value="Nam">Nam (Hắn, Y, Gã...)</option><option value="Nữ">Nữ (Nàng, Cô ấy, Thị...)</option><option value="Khác">Khác / Chưa rõ</option></select></div>
-                               </div>
-                               <div className="grid grid-cols-2 gap-4">
-                                   <div><label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1 block">Vai trò / Quan hệ chính</label><input type="text" className="w-full px-4 py-2.5 bg-slate-50 focus:bg-white ring-1 ring-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-300 transition-all" value={newChar.role} onChange={e => setNewChar({...newChar, role: e.target.value})} placeholder="VD: Nhân vật chính, Sư phụ..." /></div>
-                                   <div><label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1 block">Xưng hô đặc biệt</label><input type="text" className="w-full px-4 py-2.5 bg-slate-50 focus:bg-white ring-1 ring-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-300 transition-all" value={newChar.pronouns} onChange={e => setNewChar({...newChar, pronouns: e.target.value})} placeholder="VD: Ta - Nàng, Đệ tử - Sư tôn" /></div>
-                               </div>
-                               <div><label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1 block">Ghi chú thêm</label><input type="text" className="w-full px-4 py-2.5 bg-slate-50 focus:bg-white ring-1 ring-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-300 transition-all" value={newChar.notes} onChange={e => setNewChar({...newChar, notes: e.target.value})} placeholder="VD: Tính cách lạnh lùng, hay cười..." /></div>
-                               <button onClick={addCharacter} className="w-full py-2.5 bg-amber-100 hover:bg-amber-200 text-amber-700 font-bold rounded-xl transition-colors flex items-center justify-center gap-2"><UserPlus className="w-4 h-4" /> Thêm Nhân Vật</button>
-                           </div>
-                           <div className="space-y-2">
-                               {charProfiles.length === 0 ? (<div className="text-center py-8 text-slate-400 text-sm">Chưa có hồ sơ nào. Hãy thêm nhân vật quan trọng.</div>) : (charProfiles.map(char => (<div key={char.id} className="bg-white p-3 rounded-xl border border-slate-100 flex items-center justify-between group hover:border-amber-200 transition-colors"><div className="flex items-center gap-3"><div className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs ${char.gender === 'Nam' ? 'bg-blue-100 text-blue-600' : char.gender === 'Nữ' ? 'bg-pink-100 text-pink-600' : 'bg-slate-100 text-slate-500'}`}>{char.name.charAt(0)}</div><div><div className="font-bold text-sm text-slate-700 flex items-center gap-2">{char.name}<span className="text-[10px] font-normal px-1.5 py-0.5 bg-slate-100 rounded text-slate-500">{char.gender}</span></div><div className="text-xs text-slate-500">{char.role} {char.pronouns && <span className="mx-1.5 text-slate-300">|</span>} {char.pronouns && <span className="text-amber-600 italic">"{char.pronouns}"</span>}</div></div></div><button onClick={() => removeCharacter(char.id)} className="p-2 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-colors"><Trash2 className="w-4 h-4" /></button></div>)))}
-                           </div>
-                       </div>
-                   </div>
-                   <div className="px-6 py-4 border-t border-slate-100 bg-white flex justify-end gap-3">
-                       <button onClick={() => setShowContextBuilder(false)} className="px-5 py-2.5 text-slate-500 font-bold hover:bg-slate-50 rounded-xl transition-colors text-xs">Đóng</button>
-                       <button onClick={saveContextFromBuilder} className="px-6 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl font-bold shadow-lg shadow-amber-200/50 transition-all flex items-center gap-2 text-xs"><Save className="w-4 h-4" /> Lưu vào Ngữ Cảnh</button>
-                   </div>
-               </div>
-          </div>
-      )}
-
-      {showSmartStartModal && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-300">
-           <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto custom-scrollbar animate-in zoom-in-95 duration-200 border border-white/40 ring-1 ring-black/5 relative">
-              <div className="absolute top-0 inset-x-0 h-32 bg-gradient-to-br from-indigo-500 via-purple-500 to-pink-500 opacity-10"></div>
-              <div className="px-8 py-6 relative">
-                 <div className="w-12 h-12 bg-gradient-to-tr from-indigo-500 to-purple-600 rounded-2xl flex items-center justify-center shadow-lg shadow-indigo-200 mb-4"><Wand2 className="w-6 h-6 text-white" /></div>
-                 <h2 className="text-2xl font-display font-bold text-slate-800 mb-2">Thiết lập AI Thông minh</h2>
-                 <p className="text-sm text-slate-500 leading-relaxed">{!isDefaultPromptUI ? "Bạn đã có Prompt tùy chỉnh, nhưng hệ thống chưa có thông tin Ngữ cảnh/Glossary. Để đảm bảo chất lượng, hãy để AI phân tích trước." : "Hệ thống nhận thấy bạn chưa cấu hình đầy đủ. Hãy cung cấp thông tin để AI tự động tối ưu Prompt và Ngữ cảnh trước khi dịch."}</p>
-              </div>
-              {smartStartStep === 'idle' ? (
-                  <div className="px-8 pb-8 space-y-4 relative">
-                      <div className="space-y-4">
-                          <input type="text" className="w-full px-4 py-3 bg-slate-50 focus:bg-white ring-1 ring-slate-200 rounded-xl text-sm font-bold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-400 transition-all placeholder:font-normal" value={storyInfo.title} onChange={e => setStoryInfo({...storyInfo, title: e.target.value})} placeholder="Nhập tên truyện..." autoFocus />
-                          <input type="text" className="w-full px-4 py-3 bg-slate-50 focus:bg-white ring-1 ring-slate-200 rounded-xl text-sm font-bold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-400 transition-all placeholder:font-normal" value={storyInfo.author} onChange={e => setStoryInfo({...storyInfo, author: e.target.value})} placeholder="Nhập tên tác giả..." />
-                          <TagInput label="Ngôn ngữ gốc" icon={<Globe className="w-3.5 h-3.5" />} options={AVAILABLE_LANGUAGES} selected={storyInfo.languages} onChange={v => setStoryInfo({...storyInfo, languages: v})} placeholder="Chọn ngôn ngữ..." />
-                          <TagInput label="Thể loại" icon={<Tags className="w-3.5 h-3.5" />} options={AVAILABLE_GENRES} selected={storyInfo.genres} onChange={v => setStoryInfo({...storyInfo, genres: v})} placeholder="+ Thể loại"/>
-                           <TagInput label="Tính cách Main" icon={<Users className="w-3.5 h-3.5" />} options={AVAILABLE_PERSONALITIES} selected={storyInfo.mcPersonality} onChange={v => setStoryInfo({...storyInfo, mcPersonality: v})} placeholder="+ Tính cách"/>
-                            <div className="grid grid-cols-2 gap-3">
-                                 <TagInput label="Bối cảnh" icon={<Palette className="w-3.5 h-3.5" />} options={AVAILABLE_SETTINGS} selected={storyInfo.worldSetting} onChange={v => setStoryInfo({...storyInfo, worldSetting: v})} placeholder="+ Bối cảnh"/>
-                                 <TagInput label="Lưu phái" icon={<Sword className="w-3.5 h-3.5" />} options={AVAILABLE_FLOWS} selected={storyInfo.sectFlow} onChange={v => setStoryInfo({...storyInfo, sectFlow: v})} placeholder="+ Lưu phái"/>
-                            </div>
-                      </div>
-                      
-                      {!isDefaultPromptUI ? (
-                        <div className="bg-indigo-50/50 p-3 rounded-xl border border-indigo-100 mb-3 space-y-2 mt-2">
-                            <div className="flex items-center gap-2">
-                                <span className="text-[10px] font-bold bg-indigo-100 text-indigo-600 px-2 py-0.5 rounded flex items-center gap-1"><PenTool className="w-3 h-3" /> Phát hiện Prompt tùy chỉnh</span>
-                            </div>
-                            <label className="flex items-start gap-3 p-2 bg-white rounded-lg border border-indigo-100 cursor-pointer hover:border-indigo-300 transition-all shadow-sm">
-                                <input type="radio" name="promptMode" className="mt-1 w-4 h-4 text-indigo-600 focus:ring-indigo-500"
-                                    checked={!autoOptimizePrompt}
-                                    onChange={() => setAutoOptimizePrompt(false)}
-                                />
-                                <div>
-                                    <span className="block text-xs font-bold text-slate-700">Sử dụng Prompt hiện tại</span>
-                                    <span className="block text-[10px] text-slate-500 leading-tight">Dùng nguyên văn prompt bạn đã chỉnh sửa để phân tích ngữ cảnh và dịch.</span>
-                                </div>
-                            </label>
-                            <label className="flex items-start gap-3 p-2 bg-white rounded-lg border border-indigo-100 cursor-pointer hover:border-indigo-300 transition-all shadow-sm">
-                                <input type="radio" name="promptMode" className="mt-1 w-4 h-4 text-indigo-600 focus:ring-indigo-500"
-                                    checked={autoOptimizePrompt}
-                                    onChange={() => setAutoOptimizePrompt(true)}
-                                />
-                                <div>
-                                    <span className="block text-xs font-bold text-slate-700">AI Viết lại Prompt (Nâng cao)</span>
-                                    <span className="block text-[10px] text-slate-500 leading-tight">AI sẽ đọc prompt của bạn + thông tin truyện để tối ưu hóa chuyên sâu hơn.</span>
-                                </div>
-                            </label>
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-2 px-1 pt-1">
-                            <input type="checkbox" id="autoOptimize" className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500" checked={autoOptimizePrompt} onChange={e => setAutoOptimizePrompt(e.target.checked)} />
-                            <label htmlFor="autoOptimize" className="text-xs font-bold text-indigo-600 cursor-pointer select-none">Tự động viết lại Prompt chuyên sâu (Khuyên dùng)</label>
-                        </div>
-                      )}
-
-                      <div className="pt-2 flex gap-3">
-                          <button onClick={handleSkipSmartStart} className="flex-1 py-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 rounded-xl font-bold transition-all text-xs" title="Sử dụng Prompt mặc định và không phân tích ngữ cảnh">Dịch luôn (Prompt Gốc)</button>
-                          <button onClick={handleSmartStartRun} className="flex-[2] py-3 bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-400 hover:to-purple-500 text-white rounded-xl font-bold shadow-lg shadow-indigo-200/50 active:scale-95 transition-all flex items-center justify-center gap-2"><Sparkles className="w-4 h-4 fill-white/20" /> {!isDefaultPromptUI ? "Phân tích Ngữ Cảnh & Dịch" : "Tự Động Thiết Lập & Dịch"}</button>
-                      </div>
-                  </div>
-              ) : (
-                  <div className="px-8 pb-10 pt-2 flex flex-col items-center justify-center text-center space-y-6">
-                      <div className="relative"><div className="w-20 h-20 rounded-full border-4 border-indigo-100 border-t-indigo-500 animate-spin"></div><div className="absolute inset-0 flex items-center justify-center">{smartStartStep === 'optimizing' ? <Wrench className="w-8 h-8 text-indigo-500" /> : <Brain className="w-8 h-8 text-purple-500" />}</div></div>
-                      <div><h3 className="text-lg font-bold text-slate-800 mb-1">{smartStartStep === 'optimizing' ? "Đang thiết kế Prompt..." : "Đang đọc & phân tích ngữ cảnh..."}</h3><p className="text-xs text-slate-400 uppercase tracking-wider font-medium">Vui lòng đợi giây lát</p></div>
-                  </div>
-              )}
-           </div>
-        </div>
-      )}
+      <SmartStartModal
+          showSmartStartModal={showSmartStartModal}
+          smartStartStep={smartStartStep}
+          storyInfo={storyInfo}
+          setStoryInfo={setStoryInfo}
+          isDefaultPromptUI={isDefaultPromptUI}
+          autoOptimizePrompt={autoOptimizePrompt}
+          setAutoOptimizePrompt={setAutoOptimizePrompt}
+          handleSkipSmartStart={handleSkipSmartStart}
+          handleSmartStartRun={handleSmartStartRun}
+      />
       
-      {editingFileId && editingFile && (
-          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-              <div className="bg-white rounded-3xl shadow-2xl w-full max-w-6xl h-[85vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200 border border-white/20 ring-1 ring-black/5">
-                  <div className="px-6 py-4 border-b border-slate-100 flex justify-between items-center bg-white">
-                      <div className="flex items-center gap-3">
-                          <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl"><Columns className="w-5 h-5" /></div>
-                          <div>
-                              <h3 className="font-display font-bold text-lg text-slate-800">So Sánh & Biên Tập</h3>
-                              <p className="text-xs text-slate-500 flex items-center gap-1 font-mono">{editingFile.name} <span className="w-1 h-1 rounded-full bg-slate-300"></span> Split View</p>
-                          </div>
-                      </div>
-                      <div className="flex gap-2 items-center">
-                          {glossarySelection && (
-                              <button onClick={addToGlossary} className="px-3 py-2 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-xl text-xs font-bold flex items-center gap-2 hover:bg-emerald-100 mr-2 animate-in fade-in slide-in-from-top-2">
-                                  <Link2 className="w-3.5 h-3.5" /> Thêm "{glossarySelection.raw}={glossarySelection.edit}"
-                              </button>
-                          )}
-                          <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl mr-2">
-                              <button onClick={() => setIsHighlightMode(false)} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${!isHighlightMode ? 'bg-white text-slate-700 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}>Edit</button>
-                              <button onClick={() => setIsHighlightMode(true)} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 ${isHighlightMode ? 'bg-white text-rose-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><Bug className="w-3 h-3" /> Check Raw</button>
-                          </div>
-                          <button onClick={copyToClipboard} className="p-2.5 hover:bg-slate-100 rounded-xl text-slate-500 transition-colors border border-transparent hover:border-slate-200" title="Copy bản dịch"><Copy className="w-4 h-4" /></button>
-                          <button onClick={saveEditor} className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold shadow-lg shadow-indigo-200/50 transition-all flex items-center gap-2 text-xs"><Save className="w-4 h-4" /> Lưu Lại</button>
-                          <button onClick={() => setEditingFileId(null)} className="p-2.5 hover:bg-slate-100 rounded-full text-slate-400 hover:text-slate-600 transition-colors"><X className="w-5 h-5" /></button>
-                      </div>
-                  </div>
-                  
-                  <div className="flex-1 bg-slate-50 relative overflow-hidden flex flex-col md:flex-row">
-                       <div className="flex-1 border-r border-slate-200/60 flex flex-col h-1/2 md:h-auto min-h-0">
-                           <div className="px-4 py-2.5 bg-slate-100/50 border-b border-slate-200/60 text-xs font-bold text-slate-500 uppercase tracking-wider flex justify-between items-center backdrop-blur-sm sticky top-0 z-10">
-                               <span className="flex items-center gap-1.5"><FileText className="w-3.5 h-3.5" /> Bản Gốc (Raw)</span>
-                               <span className="text-[10px] bg-slate-200 px-1.5 py-0.5 rounded text-slate-600 font-mono">Read-only</span>
-                           </div>
-                           <div 
-                               className="flex-1 overflow-y-auto p-6 bg-slate-50/30 custom-scrollbar"
-                               ref={rawPanelRef}
-                               onScroll={(e) => handleSyncScroll(e, true)}
-                               onMouseUp={() => handleSelection(true)}
-                           >
-                               <div className="whitespace-pre-wrap font-mono text-sm leading-relaxed text-slate-600 selection:bg-slate-200">
-                                   {editingFile.content}
-                               </div>
-                           </div>
-                       </div>
-
-                       <div className="flex-1 flex flex-col h-1/2 md:h-auto min-h-0 bg-white relative group/editor">
-                           <div className="px-4 py-2.5 bg-white border-b border-slate-100 text-xs font-bold text-indigo-600 uppercase tracking-wider flex justify-between items-center sticky top-0 z-10">
-                               <span className="flex items-center gap-1.5"><Edit3 className="w-3.5 h-3.5" /> Bản Dịch (Editor)</span>
-                               <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${isHighlightMode ? 'bg-rose-100 text-rose-600' : 'bg-indigo-50 text-indigo-600'}`}>{isHighlightMode ? 'Checking Raw' : 'Editable'}</span>
-                           </div>
-                           
-                           {isHighlightMode && (
-                               <div 
-                                   ref={highlightOverlayRef}
-                                   className="absolute inset-0 top-[41px] p-6 whitespace-pre-wrap font-serif text-lg leading-loose text-transparent pointer-events-none z-0 overflow-hidden"
-                                   aria-hidden="true"
-                               >
-                                   {editContent.split('').map((char, index) => {
-                                       const isForeign = FOREIGN_CHARS_REGEX.test(char);
-                                       return (
-                                           <span key={index} className={isForeign ? "bg-rose-300 text-transparent" : ""}>{char}</span>
-                                       );
-                                   })}
-                               </div>
-                           )}
-
-                           <textarea 
-                               ref={editPanelRef}
-                               className={`flex-1 w-full h-full p-6 resize-none outline-none font-serif text-lg leading-loose bg-transparent custom-scrollbar selection:bg-indigo-100 selection:text-indigo-900 z-10 ${isHighlightMode ? 'text-slate-800/50' : 'text-slate-800'}`}
-                               value={editContent} 
-                               onChange={e => setEditContent(e.target.value)} 
-                               onScroll={(e) => handleSyncScroll(e, false)}
-                               onMouseUp={() => handleSelection(false)}
-                               spellCheck={false}
-                               placeholder="Nhập nội dung dịch tại đây..."
-                           ></textarea>
-                       </div>
-                  </div>
-              </div>
-          </div>
-      )}
+      {/* === SPRINT 2: C2 — SIDE-BY-SIDE CHAPTER EDITOR NÂNG CAO === */}
+      <SideBySideEditor
+          editingFileId={editingFileId}
+          setEditingFileId={setEditingFileId}
+          editingFile={editingFile}
+          files={files}
+          editContent={editContent}
+          setEditContent={setEditContent}
+          countForeignChars={countForeignChars}
+          goToPrevChapter={goToPrevChapter}
+          goToNextChapter={goToNextChapter}
+          formatNumber={formatNumber}
+          glossarySelection={glossarySelection}
+          addToGlossary={addToGlossary}
+          handleEditorPolish={handleEditorPolish}
+          isPolishingInEditor={isPolishingInEditor}
+          isHighlightMode={isHighlightMode}
+          setIsHighlightMode={setIsHighlightMode}
+          copyToClipboard={copyToClipboard}
+          saveEditor={saveEditor}
+          saveCurrentEditingFileSilently={saveCurrentEditingFileSilently}
+          rawPanelRef={rawPanelRef}
+          editPanelRef={editPanelRef}
+          highlightOverlayRef={highlightOverlayRef}
+          handleSyncScroll={handleSyncScroll}
+          handleSelection={handleSelection}
+          FOREIGN_CHARS_REGEX={FOREIGN_CHARS_REGEX}
+      />
       
-      {errorFileId && errorFile && (
-          <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/20 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-              <div className="bg-white/90 backdrop-blur-xl rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden animate-in zoom-in-95 duration-200 border border-white/40 ring-1 ring-black/5">
-                  <div className="px-6 py-5 border-b border-slate-100 flex justify-between items-center">
-                      <div className="flex items-center gap-3">
-                          <div className="p-2 bg-rose-100 rounded-xl"><ShieldAlert className="w-6 h-6 text-rose-600" /></div>
-                          <div><h3 className="font-display font-bold text-lg text-slate-800">Chi tiết lỗi</h3><p className="text-xs text-slate-500 font-mono">{errorFile.name}</p></div>
-                      </div>
-                      <button onClick={() => setErrorFileId(null)} className="p-2 hover:bg-slate-100 rounded-full text-slate-400"><X className="w-5 h-5" /></button>
-                  </div>
-                  <div className="p-6 space-y-4">
-                      <div className="bg-slate-50 rounded-2xl p-4 border border-slate-100 font-mono text-sm text-rose-600 break-words max-h-60 overflow-y-auto custom-scrollbar">{errorFile.errorMessage || "Unknown error"}</div>
-                  </div>
-                  <div className="px-6 py-4 border-t border-slate-100 flex justify-end gap-3">
-                      <button onClick={() => retrySingleFile(errorFile.id)} className="px-6 py-2.5 bg-rose-500 hover:bg-rose-600 text-white rounded-xl font-bold shadow-lg shadow-rose-200/50 flex items-center gap-2"><RefreshCw className="w-4 h-4" /> Thử lại</button>
-                  </div>
-              </div>
-          </div>
-      )}
+      <ErrorDetailModal
+          errorFileId={errorFileId}
+          errorFile={errorFile}
+          setErrorFileId={setErrorFileId}
+          retrySingleFile={retrySingleFile}
+      />
       
+      {/* === SPRINT 3: C3 — MULTI-PROJECT MANAGER MODAL === */}
+      <ProjectsManagerModal
+          showProjectsModal={showProjectsModal}
+          setShowProjectsModal={setShowProjectsModal}
+          newProjectTitle={newProjectTitle}
+          setNewProjectTitle={setNewProjectTitle}
+          newProjectAuthor={newProjectAuthor}
+          setNewProjectAuthor={setNewProjectAuthor}
+          handleCreateNewProject={handleCreateNewProject}
+          projectsList={projectsList}
+          loadProjects={loadProjects}
+          currentProjectId={currentProjectId}
+          handleDeleteProject={handleDeleteProject}
+          handleSwitchProject={handleSwitchProject}
+          handleSaveCurrentProjectMeta={handleSaveCurrentProjectMeta}
+      />
+
+      <DynamicGlossaryModal
+          showGlossaryModal={showGlossaryModal}
+          setShowGlossaryModal={setShowGlossaryModal}
+          discoveredTerms={discoveredTerms}
+          handleExtractGlossaryManual={handleExtractGlossaryManual}
+          isExtractingGlossary={isExtractingGlossary}
+          files={files}
+          handleAcceptAllGlossaryTerms={handleAcceptAllGlossaryTerms}
+          handleAcceptGlossaryTerm={handleAcceptGlossaryTerm}
+          handleDismissGlossaryTerm={handleDismissGlossaryTerm}
+      />
+      {/* FLOATING BOTTOM ACTION BAR */}
       {files.length > 0 && (
           <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 animate-in slide-in-from-bottom-10 fade-in duration-500">
-              <div className="glass-panel px-2 py-2 rounded-full shadow-2xl flex items-center gap-2 border border-white/50 bg-white/80">
-                  <div className="px-4 py-2 flex flex-col items-center justify-center border-r border-slate-200 pr-4 mr-1">
+              <div className="glass-panel px-3 py-2 rounded-full shadow-2xl flex items-center gap-2 border border-white/50 dark:border-slate-800 bg-white/80 dark:bg-slate-900/90 backdrop-blur-xl">
+                  <div className="px-4 py-2 flex flex-col items-center justify-center border-r border-slate-200 dark:border-slate-800 pr-4 mr-1">
                       <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Tiến độ</span>
-                      <span className="text-sm font-bold text-slate-700">{files.filter(f => f.status === FileStatus.COMPLETED).length} / {files.length}</span>
+                      <span className="text-sm font-bold text-slate-700 dark:text-slate-200">{files.filter(f => f.status === FileStatus.COMPLETED).length} / {files.length}</span>
                   </div>
-                  <label className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-slate-100 cursor-pointer transition-colors group relative">
+                  <label className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors group relative">
                       <FileUp className="w-6 h-6 text-slate-400 group-hover:text-sky-600 transition-colors mb-1" />
-                      <span className="text-[9px] font-medium text-slate-500">Thêm</span>
+                      <span className="text-[9px] font-medium text-slate-500 dark:text-slate-400">Thêm</span>
                       <input type="file" multiple accept=".txt,.zip,.epub,.docx,.doc" className="hidden" onChange={handleFileUpload} />
                   </label>
-                  <button onClick={handleDownloadRaw} className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-amber-50 cursor-pointer transition-colors group">
+                  <button onClick={handleDownloadRaw} className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer transition-colors group">
                       <FileDown className="w-6 h-6 text-slate-400 group-hover:text-amber-600 transition-colors mb-1" />
-                      <span className="text-[9px] font-medium text-slate-500 group-hover:text-amber-700">Raw</span>
+                      <span className="text-[9px] font-medium text-slate-500 dark:text-slate-400 group-hover:text-amber-500">Raw</span>
                   </button>
-                  <button onClick={handleDownloadMerged} disabled={stats.completed === 0} className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-emerald-50 disabled:opacity-50 disabled:hover:bg-transparent cursor-pointer transition-colors group">
+                  <button onClick={handleDownloadMerged} disabled={stats.completed === 0} className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-50 disabled:hover:bg-transparent cursor-pointer transition-colors group">
                       <Download className="w-6 h-6 text-slate-400 group-hover:text-emerald-600 transition-colors mb-1" />
-                      <span className="text-[9px] font-medium text-slate-500 group-hover:text-emerald-700">Gộp</span>
+                      <span className="text-[9px] font-medium text-slate-500 dark:text-slate-400 group-hover:text-emerald-500">Gộp</span>
                   </button>
-                  {/* NEW DOWNLOAD SELECTED BUTTON */}
-                  <button onClick={handleDownloadSelected} disabled={selectedFiles.size === 0} className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-cyan-50 disabled:opacity-50 disabled:hover:bg-transparent cursor-pointer transition-colors group" title="Tải File Đã Chọn">
+                  <button onClick={handleDownloadSelected} disabled={selectedFiles.size === 0} className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-cyan-50 dark:hover:bg-cyan-950/40 disabled:opacity-50 disabled:hover:bg-transparent cursor-pointer transition-colors group" title="Tải File Đã Chọn">
                       <FileOutput className="w-6 h-6 text-slate-400 group-hover:text-cyan-600 transition-colors mb-1" />
-                      <span className="text-[9px] font-medium text-slate-500 group-hover:text-cyan-700">Chọn</span>
+                      <span className="text-[9px] font-medium text-slate-500 dark:text-slate-400 group-hover:text-cyan-500">Chọn</span>
                   </button>
-                  <button onClick={() => setShowEpubModal(true)} disabled={stats.completed === 0} className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-indigo-50 disabled:opacity-50 disabled:hover:bg-transparent cursor-pointer transition-colors group">
+                  <button onClick={() => setShowEpubModal(true)} disabled={stats.completed === 0} className="flex flex-col items-center justify-center w-16 h-14 rounded-2xl hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-50 disabled:hover:bg-transparent cursor-pointer transition-colors group">
                       <Book className="w-6 h-6 text-slate-400 group-hover:text-indigo-600 transition-colors mb-1" />
-                      <span className="text-[9px] font-medium text-slate-500 group-hover:text-indigo-700">Ebook</span>
+                      <span className="text-[9px] font-medium text-slate-500 dark:text-slate-400 group-hover:text-indigo-500">Ebook</span>
                   </button>
                   {isProcessing ? (
-                      <button onClick={stopProcessing} className="w-14 h-14 bg-rose-500 hover:bg-rose-600 rounded-full flex items-center justify-center text-white shadow-lg shadow-rose-200 transition-transform hover:scale-105 active:scale-95 ml-2"><Loader2 className="w-6 h-6 animate-spin" /></button>
+                      <button onClick={stopProcessing} className="w-14 h-14 bg-rose-500 hover:bg-rose-600 rounded-full flex items-center justify-center text-white shadow-lg shadow-rose-200 dark:shadow-none transition-transform hover:scale-105 active:scale-95 ml-2"><Loader2 className="w-6 h-6 animate-spin" /></button>
                   ) : (
-                      <button onClick={handleStartButton} className="w-14 h-14 bg-gradient-to-br from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 rounded-full flex items-center justify-center text-white shadow-lg shadow-sky-200 transition-transform hover:scale-105 active:scale-95 ml-2"><Play className="w-6 h-6 fill-current ml-0.5" /></button>
+                      <button onClick={handleStartButton} className="w-14 h-14 bg-gradient-to-br from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 rounded-full flex items-center justify-center text-white shadow-lg shadow-sky-200 dark:shadow-none transition-transform hover:scale-105 active:scale-95 ml-2"><Play className="w-6 h-6 fill-current ml-0.5" /></button>
                   )}
               </div>
           </div>
